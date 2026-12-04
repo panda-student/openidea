@@ -5,7 +5,9 @@ import {
   buildRows,
   fileItem,
   matchActions,
+  matchOutsideFiles,
   mergeSymbols,
+  splitSymbolQuery,
   parseCommand,
   sectionsFor,
   stableIndex,
@@ -30,13 +32,20 @@ const sym = (
   path,
   relPath: path.replace("/p/", ""),
   range: range(line),
+  definition: true,
   score: 0,
   indices: [0],
 });
-const ws = (name: string, kind: WorkspaceSymbol["kind"], path: string, line: number): WorkspaceSymbol => ({
+const ws = (
+  name: string,
+  kind: WorkspaceSymbol["kind"],
+  path: string,
+  line: number,
+  container: string | null = null,
+): WorkspaceSymbol => ({
   name,
   kind,
-  container: null,
+  container,
   location: { path, range: range(line) },
 });
 const opts = { root: "/p", includeNonProject: false, typesOnly: false, excludeTypes: false, limit: 10 };
@@ -52,6 +61,38 @@ describe("mergeSymbols", () => {
     expect(r.items[2]!.rel).toBe("C.kt");
   });
 
+  it("matches qualified queries against the LSP symbol's container", () => {
+    const lsp = [
+      ws("getTypeList", "method", "/p/Category.php", 3, "App\\Models\\Category"),
+      ws("getTypeList", "method", "/p/Product.php", 8, "App\\Models\\Product"),
+      ws("getTypes", "function", "/p/helpers.php", 1),
+    ];
+    for (const query of ["Category::getTypeList", "Category.getTypeList", "Category#getTypeList", "Cat::getType"]) {
+      expect(
+        mergeSymbols([], lsp, query, opts).items.map((i) => i.path),
+        query,
+      ).toEqual(["/p/Category.php"]);
+    }
+    // The exact name still ranks as exact once the qualifier is taken off.
+    const exact = mergeSymbols(
+      [],
+      [...lsp, ws("getTypeListFor", "method", "/p/Category.php", 9, "Category")],
+      "Category::getTypeList",
+      opts,
+    );
+    expect(exact.items.map((i) => i.line)).toEqual([3, 9]);
+    expect(mergeSymbols([], lsp, "getTypeList", opts).items).toHaveLength(2);
+  });
+
+  it("splits a qualified symbol query like the symbol index", () => {
+    expect(splitSymbolQuery("Category::getTypeList")).toEqual({ container: "Category", name: "getTypeList" });
+    expect(splitSymbolQuery("app.Category.getTypeList")).toEqual({ container: "Category", name: "getTypeList" });
+    expect(splitSymbolQuery("Foo#bar")).toEqual({ container: "Foo", name: "bar" });
+    expect(splitSymbolQuery("Category::")).toEqual({ container: "Category", name: "" });
+    expect(splitSymbolQuery("order")).toEqual({ container: null, name: "order" });
+    expect(splitSymbolQuery(".env")).toEqual({ container: null, name: ".env" });
+  });
+
   it("puts exact LSP hits before fuzzy index hits", () => {
     const index = [sym("orderCount", "method", "/p/A.kt", 3)];
     const lsp = [ws("ord", "function", "/p/C.kt", 9)];
@@ -62,6 +103,18 @@ describe("mergeSymbols", () => {
     const lsp = [ws("orderLib", "function", "/usr/lib/x.kt", 1)];
     expect(mergeSymbols([], lsp, "ord", opts).items).toHaveLength(0);
     expect(mergeSymbols([], lsp, "ord", { ...opts, includeNonProject: true }).items[0]!.rel).toBe("/usr/lib/x.kt");
+  });
+
+  it("locates library classes by their archive, not the server's document URI", () => {
+    const jdt =
+      "jdt://contents/opentest4j-1.3.0.jar/org.opentest4j/AssertionFailedError.class?=demo/%5C/m2%5C/opentest4j-1.3.0.jar%3Corg.opentest4j%28AssertionFailedError.class";
+    const jdk = "jdt://contents/java.base/java.util/ArrayList.class?=demo/%5C/jdk%5C/lib%5C/jrt-fs.jar%60java.base";
+    const lsp = [ws("AssertionFailedError", "class", jdt, 20), ws("ArrayList", "class", jdk, 100)];
+    const all = { ...opts, includeNonProject: true };
+    expect(mergeSymbols([], lsp, "AssertionFailedError", all).items.map((i) => [i.path, i.rel])).toEqual([
+      [jdt, "opentest4j-1.3.0.jar"],
+    ]);
+    expect(mergeSymbols([], lsp, "ArrayList", all).items[0]!.rel).toBe("java.base");
   });
 
   it("applies type filters and reports overflow", () => {
@@ -144,6 +197,18 @@ describe("matchActions", () => {
 });
 
 describe("items and rows", () => {
+  it("matchOutsideFiles takes - and _ for each other, the exact spelling scoring higher", () => {
+    const files = [
+      { path: "/s/bit-matcher.txt", relPath: "bit-matcher.txt" },
+      { path: "/s/bit_matcher.txt", relPath: "bit_matcher.txt" },
+    ];
+    const hits = matchOutsideFiles(files, "bit_matcher");
+    expect(hits.map((h) => h.relPath)).toEqual(["bit-matcher.txt", "bit_matcher.txt"]);
+    expect(hits[1]!.score).toBeGreaterThan(hits[0]!.score);
+    expect(hits[0]!.indices).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(matchOutsideFiles(files, "bit.matcher")).toEqual([]);
+  });
+
   it("fileItem splits name and directory highlights", () => {
     const f = fileItem(
       { path: "/p/src/orders/OrderController.kt", relPath: "src/orders/OrderController.kt", indices: [4, 11, 12, 16] },
@@ -342,6 +407,7 @@ describe("parseCommand", () => {
       "/classes",
       "/files",
       "/symbols",
+      "/endpoints",
       "/actions",
       "/text",
     ]);

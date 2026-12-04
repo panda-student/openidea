@@ -5,6 +5,7 @@
  * batches.
  */
 import { readClipboardPlainText, readClipboardPng, writeClipboardText } from "@/platform/clipboard";
+import { choosePath, chooseSavePath } from "@/platform/choosePath";
 import { providePluginTestParser, providePluginTestSelector } from "@/workbench/contributions";
 import {
   contentTabData,
@@ -34,7 +35,7 @@ import { useRef, useState } from "react";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { setPluginDecorations } from "./decorations";
-import { setPluginConsoleRules } from "./consoleRules";
+import { setPluginConsoleLinks, setPluginConsoleRules } from "./consoleRules";
 import { editorsFor, onEditorEvent, useEditorRegistry, type TextEditorHandle } from "@/editor/api";
 import { executeAction, executeActionOrThrow, getAction, onActionExecuted } from "@/platform/actions";
 import { clearContext, setContext, type ContextValue } from "@/platform/context";
@@ -47,8 +48,14 @@ import { isRemoteWindow } from "@/platform/remote";
 import { ipcPath } from "@/platform/paths";
 import { shortcutLabel } from "@/platform/keymap";
 import { BarButton } from "@/ui/BarButton";
-import { Menu, type MenuItem } from "@/ui";
-import { notifications, maybeCommitService, maybeEditorService, registerStatusItem } from "@/workbench/contributions";
+import { Icon, Menu, type MenuItem } from "@/ui";
+import {
+  notifications,
+  maybeCommitService,
+  maybeDatabaseService,
+  maybeEditorService,
+  registerStatusItem,
+} from "@/workbench/contributions";
 import { pickItems, promptInput } from "@/workbench/inputDialogs";
 import { confirm } from "@/workbench/messages";
 import { removeTask, upsertTask, useTasks } from "@/workbench/tasks";
@@ -62,6 +69,8 @@ import { PLUGIN_LOG_EDITOR_KIND } from "./views/logEditor";
 import type { PluginLogEditorData } from "./views/logTab";
 import { bumpView, deliverViewMessage } from "./views/viewStore";
 import { revealWindowView } from "./views/viewWindows";
+import { openPluginDialog } from "./views/dialog";
+import { openPluginSettings } from "./settings";
 import { runPluginCommand, usePlugins } from "./store";
 
 // --- status bar items ---------------------------------------------------------
@@ -95,6 +104,7 @@ function setStatusItem(pluginId: string, id: string, item: StatusItem | null, wi
 /** Items declared under `[[contributes.statusBar]]`: shown until (and unless) the code sets its own. */
 interface Declared {
   item: StatusItem;
+  icon?: string;
   align: "left" | "right";
   priority: number;
 }
@@ -103,17 +113,29 @@ export const useDeclaredStatusItems = create<{ items: Map<ItemKey, { pluginId: s
   items: new Map(),
 }));
 
-export function declareStatusItem(pluginId: string, id: string, declared: Declared): () => void {
+export function declareStatusItem(
+  pluginId: string,
+  id: string,
+  declared: Declared,
+): { setIcon: (icon: string) => void; dispose: () => void } {
   const key: ItemKey = `${pluginId}/${id}`;
-  const entry = { pluginId, ...declared };
-  useDeclaredStatusItems.setState((s) => ({ items: new Map(s.items).set(key, entry) }));
-  return () =>
-    useDeclaredStatusItems.setState((s) => {
-      if (s.items.get(key) !== entry) return s;
-      const items = new Map(s.items);
-      items.delete(key);
-      return { items };
-    });
+  let current = { pluginId, ...declared };
+  useDeclaredStatusItems.setState((s) => ({ items: new Map(s.items).set(key, current) }));
+  return {
+    setIcon: (icon) =>
+      useDeclaredStatusItems.setState((s) => {
+        if (s.items.get(key) !== current) return s;
+        current = { ...current, icon };
+        return { items: new Map(s.items).set(key, current) };
+      }),
+    dispose: () =>
+      useDeclaredStatusItems.setState((s) => {
+        if (s.items.get(key) !== current) return s;
+        const items = new Map(s.items);
+        items.delete(key);
+        return { items };
+      }),
+  };
 }
 
 function PluginStatusItemView({ itemKey }: { itemKey: ItemKey }) {
@@ -121,6 +143,9 @@ function PluginStatusItemView({ itemKey }: { itemKey: ItemKey }) {
   const declared = useDeclaredStatusItems((s) => s.items.get(itemKey));
   const entry = running ?? declared;
   const t = usePluginT(entry?.pluginId ?? "");
+  const pluginName = usePlugins(
+    (s) => s.plugins.find((p) => p.id === (entry?.pluginId ?? ""))?.name ?? entry?.pluginId ?? "",
+  );
   const anchor = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   if (!entry) return null;
@@ -129,7 +154,11 @@ function PluginStatusItemView({ itemKey }: { itemKey: ItemKey }) {
   // Declared items were translated with their declaration.
   const translate = running ? t : (text: string) => text;
   const tooltip = item.tooltip ? translate(item.tooltip) : undefined;
-  const text = translate(item.text);
+  const text = item.text ? translate(item.text) : "";
+  const icon = declared?.icon;
+  if (!icon && !text) return null;
+  const effectiveTooltip = tooltip ?? (text ? undefined : pluginName);
+  const label = tooltip ?? (text || pluginName);
   const menu = running ? (item.menu ?? []) : [];
   const onClick = menu.length
     ? () => setOpen((o) => !o)
@@ -140,13 +169,14 @@ function PluginStatusItemView({ itemKey }: { itemKey: ItemKey }) {
     <VerbatimTextContext.Provider value={true}>
       <BarButton
         ref={anchor}
-        tooltip={tooltip}
-        aria-label={tooltip ?? text}
+        tooltip={effectiveTooltip}
+        aria-label={label}
         aria-haspopup={menu.length ? "menu" : undefined}
         aria-expanded={menu.length ? open : undefined}
         onClick={onClick}
       >
-        {text}
+        {icon && <Icon name={icon} size={14} />}
+        {text && <span>{text}</span>}
       </BarButton>
       {menu.length > 0 && (
         <Menu
@@ -155,7 +185,7 @@ function PluginStatusItemView({ itemKey }: { itemKey: ItemKey }) {
           anchor={anchor}
           placement="top-end"
           items={statusMenuItems(pluginId, menu, translate)}
-          aria-label={tooltip ?? text}
+          aria-label={label}
         />
       )}
     </VerbatimTextContext.Provider>
@@ -509,28 +539,46 @@ const openPrompts = new Map<string, AbortController>();
 /** The user's answer in the shape `plugin_answer_prompt` takes: `null` when dismissed. */
 async function askUser(prompt: Prompt, signal: AbortSignal): Promise<string[] | null> {
   switch (prompt.kind) {
+    case "pickFile":
     case "pickDirectory": {
       if (signal.aborted) return null;
       try {
-        const { open } = await import("@/platform/dialog");
+        let path: string | null;
+        if (prompt.kind === "pickDirectory") {
+          path = await choosePath(
+            { directory: true, title: prompt.title, defaultPath: prompt.initial ?? undefined },
+            signal,
+          );
+        } else {
+          const options = { title: prompt.title, filters: prompt.filters };
+          path = prompt.save
+            ? await chooseSavePath({ ...options, defaultPath: prompt.name ?? undefined }, signal)
+            : await choosePath({ ...options, directory: false }, signal);
+        }
         if (signal.aborted) return null;
-        const selected = await open({
-          directory: true,
-          multiple: false,
-          title: prompt.title,
-          defaultPath: prompt.initial ?? undefined,
-        });
-        if (signal.aborted) return null;
-        const path = Array.isArray(selected) ? selected[0] : selected;
         return path ? [ipcPath(path)] : null;
       } catch (error) {
         if (!signal.aborted)
-          notifications().notify({ level: "error", title: tx("Cannot choose a directory"), body: String(error) });
+          notifications().notify({
+            level: "error",
+            title: prompt.kind === "pickDirectory" ? tx("Cannot choose a directory") : tx("Cannot choose a file"),
+            body: String(error),
+          });
         return null;
       }
     }
     case "quickPick":
-      return pickItems({ title: prompt.title, items: prompt.items, multiple: prompt.multiple, signal, verbatim: true });
+      // A plugin asks for a pick precisely so the user can choose from what it searched; the
+      // list is often longer than a screen, and even a short one is easier to narrow than to
+      // arrow through. So the field is always there, not gated on the item count.
+      return pickItems({
+        title: prompt.title,
+        items: prompt.items,
+        multiple: prompt.multiple,
+        signal,
+        verbatim: true,
+        filter: true,
+      });
     case "input": {
       const text = await promptInput({
         title: prompt.prompt,
@@ -661,11 +709,22 @@ export function handleRuntimeEvent(e: PluginEvent): boolean {
     case "consoleRulesChanged":
       setPluginConsoleRules(e.pluginId, e.rules);
       return true;
+    case "openDatabaseConsole":
+      if (e.sql) void maybeDatabaseService()?.openConsoleWith(e.sourceId, e.sql, e.schema ?? undefined);
+      else void maybeDatabaseService()?.openConsole(e.sourceId, e.schema ?? undefined);
+      return true;
+    case "openDatabaseTable":
+      maybeDatabaseService()?.openTableData(e.sourceId, e.schema, e.table, e.catalog ?? undefined);
+      return true;
+    case "consoleLinksChanged":
+      setPluginConsoleLinks(e.pluginId, e.rules);
+      return true;
     case "editorOpen": {
       const r = e.selection;
       void maybeEditorService()?.openFile(e.path, {
         focus: true,
         selection: r ? { line: r.start.line, col: r.start.col, endLine: r.end.line, endCol: r.end.col } : undefined,
+        ...(e.asText ? { asText: true } : {}),
       });
       return true;
     }
@@ -746,8 +805,15 @@ export function handleRuntimeEvent(e: PluginEvent): boolean {
       }
       return true;
     case "openTerminal":
-      // The program was approved (`process:`) and verified by the host.
-      void executeAction("terminal.runCommand", { program: e.program, args: e.args, name: e.title, cwd: e.cwd });
+      // The program was approved (`process:`) and verified by the host. Its tab stays when it
+      // ends: a program that prints and exits would otherwise take its output with it.
+      void executeAction("terminal.runCommand", {
+        program: e.program,
+        args: e.args,
+        name: e.title,
+        cwd: e.cwd,
+        keepOpen: true,
+      });
       return true;
     case "outputChanged":
       setPluginOutput(e.pluginId, e.channel, e.text);
@@ -816,7 +882,10 @@ export function handleRuntimeEvent(e: PluginEvent): boolean {
       void answerClipboard(e.requestId, e.pluginId);
       return true;
     case "revealView":
-      revealWindowView(e.pluginId, e.view);
+      if (!openPluginDialog(e.pluginId, e.view)) revealWindowView(e.pluginId, e.view);
+      return true;
+    case "openSettings":
+      openPluginSettings(e.pluginId, e.page ?? null, e.permissions);
       return true;
     default:
       return false;
@@ -897,6 +966,31 @@ async function handleWindowRequest(e: Extract<PluginEvent, { type: "windowReques
         data,
       });
       await pluginsBackend().answerCommand(e.requestId, { kind: "value", value: null });
+      return;
+    }
+    if (r.kind === "stopRun") {
+      if (!getAction("run.pluginStop")) throw new Error("Run service unavailable");
+      await executeActionOrThrow("run.pluginStop", { id: r.id });
+      if (e.requestId) await pluginsBackend().answerCommand(e.requestId, { kind: "value", value: null });
+      return;
+    }
+    if (r.kind === "upsertRunConfiguration") {
+      if (!getAction("run.pluginUpsert")) throw new Error("Run service unavailable");
+      let savedId = "";
+      await executeActionOrThrow("run.pluginUpsert", {
+        pluginId: e.pluginId,
+        draft: r.draft,
+        onSaved: (id: string) => {
+          savedId = id;
+        },
+      });
+      if (e.requestId) await pluginsBackend().answerCommand(e.requestId, { kind: "value", value: savedId });
+      return;
+    }
+    if (r.kind === "openEditConfigurations") {
+      if (!getAction("run.editConfigs")) throw new Error("Run service unavailable");
+      await executeActionOrThrow("run.editConfigs", r.configId ?? undefined);
+      if (e.requestId) await pluginsBackend().answerCommand(e.requestId, { kind: "value", value: null });
       return;
     }
     const finish = (status: number | null, stopped: boolean) => {

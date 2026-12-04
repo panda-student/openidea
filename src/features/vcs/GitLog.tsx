@@ -1,7 +1,9 @@
 import { tx } from "@/platform/i18n";
+import { executeAction } from "@/platform/actions";
 import { call, commands } from "@/platform/ipc";
 import { useWorkflowSettings } from "@/platform/workflowSettings";
 import {
+  Button,
   EmptyState,
   IconButton,
   SplitGroup,
@@ -12,16 +14,19 @@ import {
   useFrozenWhileWindowResizes,
 } from "@/ui";
 import { copySelectionOnKeyDown } from "@/ui/selectableText";
+import { useSelectionVisibility } from "@/ui/useSelectionBoundary";
 import { spanStyle } from "@/ui/ansi";
 import clsx from "clsx";
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { LocalChangesView, StashContent, tabItems, useStashTabCounts } from "./CommitView";
 import styles from "./GitLog.module.css";
-import { WorktreesPanel } from "./gitMenuDialogs";
+import { WorktreesPanel } from "./WorktreesPanel";
+import { SvnIncomingPanel, SvnWorkingCopiesPanel } from "./svnPanels";
 import { gitTabs, shownTab } from "./gitTabs";
 import { BranchesPanel } from "./log/BranchesPanel";
-import { CommitDetails } from "./log/CommitDetails";
+import { CommitDetails, useDiffLocation } from "./log/CommitDetails";
 import { CommitList } from "./log/CommitList";
+import { FileHistoryDiffPreview } from "./log/FileHistoryDiffPreview";
 import { FilterBar } from "./log/FilterBar";
 import { useLogRepositories, useReadOnlyLog } from "./log/logHooks";
 import { PANE_STYLE } from "./log/shared";
@@ -32,6 +37,7 @@ import { LogScope } from "./LogScope";
 import {
   closeLogTab,
   initLogBranchFilter,
+  isLogTab,
   logState,
   refsSignature,
   reloadLog,
@@ -41,17 +47,20 @@ import {
 import { branchesByRepo } from "./multiRoot";
 import { stripSlash } from "./model";
 import { clearConsole, useVcsConsole } from "./ops";
-import { loadBranches, useVcs } from "./store";
+import { loadBranches, refreshNow, useAnyGit, useVcs } from "./store";
+import { UnavailableReposBanner } from "./UnavailableReposBanner";
 
 /** The Git window's tabs (they depend on the commit interface) and the one shown. */
 function useGitTabs() {
   const available = useVcs((s) => s.available);
   const modal = useWorkflowSettings((s) => !s.vcs.commit.nonModal);
-  const combine = useWorkflowSettings((s) => s.vcs.git.combineStashAndShelf);
+  const anyGit = useAnyGit();
+  const hasSvn = useVcs((s) => s.roots.some((r) => s.kinds[r] === "subversion"));
+  const combine = useWorkflowSettings((s) => s.vcs.git.combineStashAndShelf) && anyGit;
   const tab = useGitLog((s) => s.tab);
   const logTabs = useGitLog((s) => s.logTabs);
   const counts = useStashTabCounts(available && modal);
-  const tabs = gitTabs({ modal, combine, tab, logTabs, ...counts });
+  const tabs = gitTabs({ modal, combine, tab, logTabs, ...counts, noGit: !anyGit, workingCopies: hasSvn, hasSvn });
   return { tabs, shown: shownTab(tab, tabs, combine) };
 }
 
@@ -83,6 +92,15 @@ export function GitToolWindow() {
   // window drag; they follow the window once it stops.
   const root = useRef<HTMLDivElement>(null);
   useFrozenWhileWindowResizes(root);
+  // The last log tab shown stays mounted (hidden, keeping its layout) while another tab is shown,
+  // so switching back to it neither rebuilds its rows, graph and branch tree nor reloads it.
+  const logTabs = useGitLog((s) => s.logTabs);
+  const logShown = isLogTab(shown, logTabs);
+  const [lastLog, setLastLog] = useState<string | null>(null);
+  if (logShown && lastLog !== shown) setLastLog(shown);
+  const keptLog = logShown ? shown : lastLog && isLogTab(lastLog, logTabs) ? lastLog : null;
+  const logHost = useRef<HTMLDivElement>(null);
+  useSelectionVisibility(logHost, !!keptLog && (available || external));
   if (!available && !external)
     return (
       <EmptyState title="Version control is not configured">
@@ -100,16 +118,23 @@ export function GitToolWindow() {
       {shown === "changes" ? (
         <LocalChangesView />
       ) : shown === "shelf" || shown === "stashes" ? (
-        <StashContent tab={shown} />
+        <StashContent tab={shown} toolWindow="git" />
       ) : shown === "console" ? (
         <ConsoleView />
+      ) : shown === "incoming" ? (
+        <SvnIncomingPanel />
       ) : shown === "worktrees" ? (
         <WorktreesPanel className={styles.worktrees} listClassName={styles.worktreeList} />
-      ) : (
-        // Each log tab has its own view (its filters and commits are swapped into the store).
-        <LogScope id={shown}>
-          <LogView key={shown} />
-        </LogScope>
+      ) : shown === "svnInfo" ? (
+        <SvnWorkingCopiesPanel />
+      ) : null}
+      {keptLog && (
+        <div ref={logHost} className={clsx(styles.logHost, !logShown && styles.logHidden)} inert={!logShown}>
+          {/* Each log tab has its own view (its filters and commits are swapped into the store). */}
+          <LogScope id={keptLog}>
+            <LogView key={keptLog} />
+          </LogScope>
+        </div>
       )}
     </div>
   );
@@ -128,8 +153,17 @@ export function LogView() {
   const root = useVcs((s) => s.root);
   const repo = useLogRepositories();
   const readOnly = useReadOnlyLog();
-  const showBranches = useLogOptions((s) => s.showBranches);
+  const shallowRepo = useVcs((s) => (repo.length === 1 && s.heads[repo[0]!]?.shallow ? repo[0] : undefined));
+  const unavailableRoots = useVcs((s) => s.unavailableRoots);
+  const vcsLoading = useVcs((s) => s.unavailableRoots.length > 0 && s.loading);
+  const remoteBusy = useVcs((s) => !!s.remoteBusy);
+  const comparison = useGitLog((s) => !!s.logTabs.find((t) => t.id === (scope ?? s.shownLog))?.comparison);
+  const showBranches = useLogOptions((s) => s.showBranches) && !comparison;
   const showDetails = useLogOptions((s) => s.showDetails);
+  // IDEA's file history shows the file's diff beside the revisions; "Editor" opens it in a tab instead.
+  const diffPreview = useLogOptions((s) => s.diffPreview);
+  const diffLocation = useDiffLocation(true);
+  const historyDiff = diffPreview && diffLocation !== "editor" ? diffLocation : null;
   const historyPath = useGitLog((s) => {
     const tab = s.logTabs.find((t) => t.id === (scope ?? s.shownLog));
     return tab?.kind === "history" && stripSlash(tab.target) !== tab.repo ? tab.target : null;
@@ -203,7 +237,7 @@ export function LogView() {
     const state = logState(scope ?? undefined);
     if (mounted.current || !state.loading) void reloadLog({ preserve: state.commits.length > 0 }, scope ?? undefined);
     mounted.current = true;
-    if (!readOnly) void loadBranches().catch(() => undefined);
+    if (!readOnly) void loadBranches(false).catch(() => undefined);
   }, [root, repo, readOnly, scope]);
 
   // Once the repository's branches are known, settle the branch filter (the
@@ -233,27 +267,46 @@ export function LogView() {
 
   if (historyPath && historyPath === filePath)
     return (
-      <div className={styles.log}>
-        <FilterBar fileHistory />
-        <SplitGroup
-          orientation="vertical"
-          id="git-file-history"
-          storageKey={`openidea.vcs.fileHistorySplit.${showDetails ? "details" : "noDetails"}`}
-          className={styles.split}
-        >
-          <SplitPanel id="revisions" defaultSize="70%" minSize="25%">
-            <CommitList fileHistory />
-          </SplitPanel>
-          {showDetails && (
-            <>
-              <SplitHandle aria-label={tx("Details")} />
-              <SplitPanel id="details" defaultSize="30%" minSize="20%">
-                <CommitDetails key={selection.join(" ") || "none"} commits={commits} fileHistory />
+      // Its own layout per preview location, so each keeps its sizes (IDEA: vcs.history.diff.splitter.proportion).
+      <SplitGroup
+        key={historyDiff ?? "none"}
+        orientation={historyDiff === "bottom" ? "vertical" : "horizontal"}
+        id={`git-file-history-diff-${historyDiff ?? "none"}`}
+        storageKey={`openidea.vcs.fileHistoryDiffSplit.${historyDiff ?? "none"}`}
+        className={styles.split}
+      >
+        <SplitPanel id="history" style={PANE_STYLE} defaultSize="70%" minSize="25%">
+          <div className={styles.log}>
+            <FilterBar fileHistory />
+            <SplitGroup
+              orientation="vertical"
+              id="git-file-history"
+              storageKey={`openidea.vcs.fileHistorySplit.${showDetails ? "details" : "noDetails"}`}
+              className={styles.split}
+            >
+              <SplitPanel id="revisions" defaultSize="70%" minSize="25%">
+                <CommitList fileHistory />
               </SplitPanel>
-            </>
-          )}
-        </SplitGroup>
-      </div>
+              {showDetails && (
+                <>
+                  <SplitHandle aria-label={tx("Details")} />
+                  <SplitPanel id="details" defaultSize="30%" minSize="20%">
+                    <CommitDetails key={selection.join(" ") || "none"} commits={commits} fileHistory />
+                  </SplitPanel>
+                </>
+              )}
+            </SplitGroup>
+          </div>
+        </SplitPanel>
+        {historyDiff && (
+          <>
+            <SplitHandle aria-label={tx("Diff")} />
+            <SplitPanel id="diff" style={PANE_STYLE} defaultSize="30%" minSize="15%">
+              <FileHistoryDiffPreview commits={commits} target={historyPath} />
+            </SplitPanel>
+          </>
+        )}
+      </SplitGroup>
     );
 
   return (
@@ -262,7 +315,7 @@ export function LogView() {
       key={showBranches ? "branches" : "no-branches"}
       orientation="horizontal"
       id={showBranches ? "git-log" : "git-log-no-branches"}
-      storageKey={`openidea.vcs.logSplit.${showBranches ? "branches" : "noBranches"}.${showDetails ? "details" : "noDetails"}`}
+      storageKey={`openidea.vcs.logSplit.${comparison ? "compare" : showBranches ? "branches" : "noBranches"}.${showDetails ? "details" : "noDetails"}`}
       className={styles.split}
     >
       {showBranches && (
@@ -276,7 +329,49 @@ export function LogView() {
       <SplitPanel id="commits" style={PANE_STYLE} defaultSize="54%" minSize="25%">
         <div className={styles.log}>
           <FilterBar />
-          <CommitList />
+          {!readOnly && repo.length > 0 && <UnavailableReposBanner />}
+          {!readOnly && shallowRepo && (
+            <div className={styles.shallowHistory}>
+              <T>This repository is a shallow clone.</T>
+              <Button
+                variant="ghost"
+                disabled={remoteBusy}
+                onClick={() => void executeAction("vcs.unshallow", { repo: shallowRepo })}
+              >
+                Fetch Full History
+              </Button>
+            </div>
+          )}
+          {!readOnly && repo.length === 0 && unavailableRoots.length > 0 ? (
+            <EmptyState
+              icon="warning"
+              title={unavailableRoots.length > 1 ? "Repositories are unavailable" : "Repository is unavailable"}
+              actions={
+                <>
+                  <Button
+                    disabled={vcsLoading}
+                    onClick={() => {
+                      void refreshNow();
+                      void executeAction("project.refresh");
+                    }}
+                  >
+                    <T>Retry</T>
+                  </Button>
+                  <Button variant="ghost" onClick={() => void executeAction("file.settings", "vcs.mappings")}>
+                    <T>Directory Mappings…</T>
+                  </Button>
+                </>
+              }
+            >
+              <T>
+                {unavailableRoots.length > 1
+                  ? "Make sure the repository directories are accessible and retry."
+                  : "Make sure the repository directory is accessible and retry."}
+              </T>
+            </EmptyState>
+          ) : (
+            <CommitList />
+          )}
         </div>
       </SplitPanel>
       {showDetails && (
@@ -333,7 +428,11 @@ function ConsoleView() {
               ? l.spans.map((s, i) => (
                   // A background without a colour of its own keeps the default text colour, as in
                   // a terminal, not the red of an error line.
-                  <span key={i} style={s.bg && !s.fg ? { ...spanStyle(s), color: "var(--fg)" } : spanStyle(s)}>
+                  <span
+                    // oxlint-disable-next-line react/no-array-index-key -- ANSI spans repeat; position in an immutable line is stable
+                    key={i}
+                    style={s.bg && !s.fg ? { ...spanStyle(s), color: "var(--fg)" } : spanStyle(s)}
+                  >
                     {s.text}
                   </span>
                 ))

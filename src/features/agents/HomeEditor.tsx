@@ -6,7 +6,7 @@ import { executeAction } from "@/platform/actions";
 import { call, commands } from "@/platform/ipc";
 import { useTx, useTxTemplate } from "@/platform/i18n";
 import { basename, useProject } from "@/platform/project";
-import { Icon, Select, T, tooltipAttrs, type SelectOption } from "@/ui";
+import { Icon, IconButton, Select, T, tooltipAttrs, type SelectOption } from "@/ui";
 import { defaultTaskProject } from "./project";
 import { maybeEditorService, useEditorShown, type EditorInput } from "@/workbench/contributions";
 import { Composer } from "./Composer";
@@ -15,6 +15,7 @@ import { canSend, emptyDraft } from "./composerModel";
 import { ConfigPickers } from "./ConfigPickers";
 import { HermesProfilePicker } from "./HermesProfilePicker";
 import { McpPicker } from "./McpPicker";
+import { MemoryPicker } from "./MemoryPicker";
 import { SkillsPicker } from "./SkillsPicker";
 import { useEffortFocus } from "./effortFocus";
 import { useAgentFontZoomSurface } from "./fontZoom";
@@ -27,6 +28,7 @@ import {
   refreshProviders,
   refreshModels,
   setDraftMcpOverrides,
+  setDraftMemoryOverrides,
   setDraftSkillOverrides,
   setDraftOption,
   startTask,
@@ -34,7 +36,9 @@ import {
   useAgentCommands,
   useAgents,
 } from "./store";
+import { useGitEnabled } from "@/platform/gitEnabled";
 import { useAgentSettings } from "./agentSettings";
+import { openAutomationDialog } from "./automationsModel";
 import styles from "./Home.module.css";
 
 export function HomeEditor({ docked = false, input }: { docked?: boolean; input?: EditorInput }) {
@@ -68,6 +72,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
   const [starting, setStarting] = useState(false);
   const [mcpOpenRequest, setMcpOpenRequest] = useState(0);
   const [skillsOpenRequest, setSkillsOpenRequest] = useState(0);
+  const [memoryOpenRequest, setMemoryOpenRequest] = useState(0);
   // Kept mounted while another tab shows: what changed meanwhile is read again when it shows.
   const shown = useEditorShown();
 
@@ -101,9 +106,9 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
   const catalog = useAgents((s) => s.modelCatalogs.get(provider?.id ?? ""));
   const requestingModels = useAgents((s) => s.modelRequests.has(provider?.id ?? ""));
   const requestTarget = useAgents((s) => s.modelRequestTargets.get(provider?.id ?? ""));
-  const { defaults, fitWindowWidth } = useAgentSettings();
+  const { defaults, fitWindowWidth, newTaskApprovals } = useAgentSettings();
   const providerDefaults = (provider && defaults[provider.id]) || {};
-  const config = draftConfig(provider, draft, providerDefaults);
+  const config = draftConfig(provider, draft, providerDefaults, newTaskApprovals);
   const model = config.find((o) => o.category === "model");
   const selectedModel = model?.current ?? null;
   const selectedModelRef = useRef(selectedModel);
@@ -154,7 +159,8 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
   const agentCommands = useAgentCommands(provider?.id, null, provider?.commands ?? NO_COMMANDS);
   const providerOptions: SelectOption[] = agentOptions(providers, tx, providerIcon);
   // Without git under the project there are no worktrees: force the local checkout.
-  const isGit = project?.workspace ? repoState?.root === root && repoState.isGit : (project?.isGit ?? false);
+  const gitOn = useGitEnabled();
+  const isGit = gitOn && (project?.workspace ? repoState?.root === root && repoState.isGit : (project?.isGit ?? false));
   const isolation = isGit ? draft.isolation : "local";
   const base = draft.base ?? current;
   const canStart =
@@ -166,6 +172,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
 
   const openMcp = () => setMcpOpenRequest((n) => n + 1);
   const openSkills = () => setSkillsOpenRequest((n) => n + 1);
+  const openMemory = () => setMemoryOpenRequest((n) => n + 1);
   // The agent shows as its icon; its name and version are in the tooltip.
   const agentTitle = [provider?.name ?? tx("Agent"), probe?.version].filter(Boolean).join(" ");
 
@@ -184,7 +191,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
       className={clsx(styles.home, docked && styles.docked, fitWindowWidth && styles.fitWidth)}
       style={zoomStyle}
     >
-      {/* In the tool window the box sits at the bottom, under the question centred in the space above. */}
+      {/* In the tool window the box sits at the bottom, with the question as a hint line just above it. */}
       {docked && (
         <div className={styles.dockedIntro}>
           <h1 className={styles.heading}>
@@ -212,12 +219,14 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
           onSubmit={start}
           onOpenMcp={openMcp}
           onOpenSkills={openSkills}
+          onOpenMemory={openMemory}
           disabled={!canStart}
           addMenu={
             provider
               ? [
                   { id: "mcp", label: "MCP Servers…", icon: "plugin", run: openMcp },
-                  { id: "skills", label: "Skills…", icon: "bulb", run: openSkills },
+                  { id: "skills", label: "Skills…", icon: "skills", run: openSkills },
+                  { id: "memory", label: "Memory…", icon: "history", run: openMemory },
                 ]
               : undefined
           }
@@ -277,15 +286,48 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
                   hideTrigger
                 />
               )}
+              {provider && (
+                <MemoryPicker
+                  provider={provider.id}
+                  overrides={draft.memoryOverrides}
+                  onChange={setDraftMemoryOverrides}
+                  openRequest={memoryOpenRequest}
+                  hideTrigger
+                />
+              )}
             </>
           }
           actions={
-            <SubmitButton
-              label={starting ? "Starting…" : "Start"}
-              pending={starting}
-              disabled={!canStart}
-              onClick={start}
-            />
+            <>
+              <IconButton
+                icon="clock"
+                size="small"
+                title="New Agent Automation…"
+                onClick={() =>
+                  openAutomationDialog({
+                    prefillPrompt: composer.text.trim(),
+                    prefillSettings: {
+                      projectRoot: root || null,
+                      isolation,
+                      base: isolation === "worktree" ? draft.base : null,
+                      provider: provider?.id ?? draft.provider,
+                      config: config.filter(
+                        (o) => o.category !== "permissions" && o.category !== "approval" && o.category !== "mode",
+                      ),
+                      mcpOverrides: draft.mcpOverrides,
+                      skillOverrides: draft.skillOverrides,
+                      memoryOverrides: draft.memoryOverrides,
+                    },
+                  })
+                }
+              />
+              <SubmitButton
+                label={starting ? "Starting…" : "Start"}
+                pending={starting}
+                disabled={!canStart}
+                onClick={start}
+              />
+            </>
           }
         />
         {/* Under the box: where the agent works. Project and checkout on the left, the branch on the right. */}
@@ -299,6 +341,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
               options={members.map((path) => ({
                 value: path,
                 label: basename(path),
+                verbatim: true,
                 detail: path,
                 icon: "folder",
               }))}
@@ -317,6 +360,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
             <Select
               variant="ghost"
               aria-label="Isolation"
+              alignDetails
               value={isolation}
               options={[
                 {
@@ -349,7 +393,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
               aria-label="Base branch"
               searchable
               value={base}
-              options={branches.map((b) => ({ value: b.name, label: b.name, icon: "branch" }))}
+              options={branches.map((b) => ({ value: b.name, label: b.name, verbatim: true, icon: "branch" }))}
               onChange={(b) => updateDraft({ base: b === current ? null : b })}
             />
           )}

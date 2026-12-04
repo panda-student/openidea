@@ -5,6 +5,8 @@
 //! this machine's Python must not have Django installed.
 #![cfg(unix)]
 
+mod common;
+
 use ide_core::IdeEvent;
 use ide_host::{Host, HostConfig, ops};
 use ide_run::{OutputChunk, RunConfig};
@@ -18,11 +20,6 @@ type Events = Arc<Mutex<Vec<IdeEvent>>>;
 
 fn host(base: &Path, events: &Events) -> Arc<Host> {
     Arc::new(Host::new(HostConfig {
-        config_dir: base.join("config"),
-        data_dir: base.join("data"),
-        local_data_dir: base.join("data"),
-        languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
-        syntax: Arc::default(),
         sink_for: Box::new({
             let events = events.clone();
             move |_| {
@@ -30,9 +27,7 @@ fn host(base: &Path, events: &Events) -> Arc<Host> {
                 Arc::new(move |e: IdeEvent| events.lock().unwrap().push(e))
             }
         }),
-        owner: |w| w,
-        runtime: tokio::runtime::Handle::current(),
-        project_environment: false,
+        ..common::host_config(base)
     }))
 }
 
@@ -112,7 +107,7 @@ async fn compose_target_is_the_python_interpreter() {
     eprintln!("run target interpreter: {after:?}");
     assert!(after.iter().all(|m| !m.contains("could not be resolved")), "{after:?}");
 
-    let info = ops::sdk::sdk_container_python(&host, WINDOW).unwrap().expect("a run target interpreter");
+    let info = ops::sdk::sdk_container_python(&host, WINDOW).await.unwrap().expect("a run target interpreter");
     eprintln!("snapshot: version {:?}, image {:?}, folders {:?}", info.version, info.image, info.folders);
     assert_eq!(info.name, "Compose web");
     assert!(info.version.as_deref().is_some_and(|v| v.starts_with("3.12.")), "{info:?}");

@@ -8,7 +8,7 @@ async function openRecent(page: Page, kind: "recentFiles" | "recentLocations") {
   }, kind);
 }
 
-test("Recent Files keeps directories beside names and leaves room for files in a narrow window", async ({
+test("Recent Files shows only names and keeps the selected path in the footer in a narrow window", async ({
   workbench: page,
 }) => {
   await stubDesktop(page);
@@ -20,20 +20,19 @@ test("Recent Files keeps directories beside names and leaves room for files in a
   const files = dialog.getByRole("listbox", { name: "Recent files" });
   const row = files.getByRole("option").first();
   const name = row.getByText("InvoiceService.ts", { exact: true });
-  const directory = row.getByText("src/orders", { exact: true });
+  const footer = dialog.locator("footer");
   await expect(name).toBeVisible();
-  const nameRight = await name.evaluate((el) => el.getBoundingClientRect().right);
-  const dirLeft = (await directory.boundingBox())!.x;
-  expect(dirLeft - nameRight).toBeLessThanOrEqual(8);
+  await expect(row).not.toContainText("src/orders");
+  await expect(footer.locator("bdi")).toHaveText("/dev/acme-api/src/orders/InvoiceService.ts");
 
   await page.setViewportSize({ width: 400, height: 500 });
   expect((await files.boundingBox())!.width).toBeGreaterThan(200);
   expect((await dialog.getByRole("textbox", { name: "Filter recent files" }).boundingBox())!.width).toBeGreaterThan(
     200,
   );
-  await expect.poll(() => directory.evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThan(20);
+  await expect(row).not.toContainText("src/orders");
+  await expect(footer.locator("bdi")).toHaveText("/dev/acme-api/src/orders/InvoiceService.ts");
   await expect(dialog.getByRole("button", { name: /Recent Locations/ })).toBeVisible();
-  const footer = dialog.locator("footer");
   await expect(footer).toBeInViewport({ ratio: 1 });
   expect(
     await dialog.locator("[data-dialog-body]").evaluate((el) => el.scrollHeight - el.clientHeight),
@@ -92,4 +91,43 @@ test("Recent Locations keeps all snippet lines visible when the editor font grow
   expect((await filter.boundingBox())!.width).toBeGreaterThan(200);
   await expect(row.getByText("changed", { exact: true })).toBeInViewport({ ratio: 1 });
   await expect(filter).toBeFocused();
+});
+
+test("Recent Locations shows each file name once with its parent directory", async ({ workbench: page }) => {
+  await stubDesktop(page);
+  await page.evaluate(async () => {
+    const tracking = "/src/features/search/common/tracking.ts";
+    const { useTracking } = await import(/* @vite-ignore */ tracking);
+    const now = Date.now();
+    useTracking.setState({
+      locations: [
+        ["README.md", "# Shop API"],
+        ["packages/billing/Routes.ts", "registerBillingRoutes();"],
+        ["packages/checkout/Routes.ts", "registerCheckoutRoutes();"],
+      ].map(([path, snippet], index) => ({
+        path: `/dev/acme-api/${path}`,
+        line: 0,
+        col: 0,
+        changed: false,
+        time: now - index * 60000,
+        snippet: [snippet],
+        snippetStart: 0,
+      })),
+    });
+  });
+  await openRecent(page, "recentLocations");
+  const dialog = page.getByRole("dialog", { name: "Recent Locations", exact: true });
+  const rows = dialog.getByRole("option");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.filter({ hasText: "# Shop API" }).getByText("README.md", { exact: true })).toHaveCount(1);
+
+  const billing = rows.filter({ hasText: "registerBillingRoutes();" });
+  const checkout = rows.filter({ hasText: "registerCheckoutRoutes();" });
+  await expect(billing.getByText("packages/billing", { exact: true })).toBeVisible();
+  await expect(checkout.getByText("packages/checkout", { exact: true })).toBeVisible();
+  await expect(checkout.getByTitle("packages/checkout/Routes.ts", { exact: true })).toBeVisible();
+
+  await dialog.getByRole("textbox", { name: "Filter recent locations" }).fill("packages/checkout");
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText("registerCheckoutRoutes();");
 });

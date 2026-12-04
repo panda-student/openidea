@@ -122,8 +122,11 @@ describe("commonBranches", () => {
   });
 
   it("is current only when checked out everywhere", () => {
-    const common = commonBranches([[b("dev", { current: true })], [b("dev")]]);
-    expect(common.local).toEqual([{ name: "dev", remote: false, current: false, favorite: false, upstream: false }]);
+    const members = [b("dev", { current: true }), b("dev")];
+    const common = commonBranches(members.map((branch) => [branch]));
+    expect(common.local).toEqual([
+      { name: "dev", remote: false, current: false, favorite: false, upstream: false, members },
+    ]);
   });
 
   it("marks a common branch with an upstream in any repository", () => {
@@ -154,6 +157,29 @@ describe("buildMultiRepoRows", () => {
       "  dev (current)",
       "  main",
       "> Common Remote Branches",
+    ]);
+  });
+
+  it("lists the Git repositories' common branches beside a Subversion working copy (Review #3 High 3)", () => {
+    const wc = { root: "/p/wc", name: "wc", head: "trunk", headCommit: "7", git: false };
+    const rows = summary(
+      buildMultiRepoRows({ ...input, repos: [...repos, wc], branches: { ...branches, "/p/wc": [] }, query: "" }),
+    );
+    expect(rows).not.toContain("! Branches have diverged");
+    expect(rows.slice(-4)).toEqual([
+      "v Common Local Branches",
+      "  dev (current)",
+      "  main",
+      "> Common Remote Branches",
+    ]);
+  });
+
+  it("lists the current repository first, keeping the others' order and colours", () => {
+    const rows = summary(buildMultiRepoRows({ ...input, current: "/p/ology-gateway", query: "" }));
+    expect(rows.filter((r) => r.startsWith("repo"))).toEqual([
+      "repo ology-gateway [dev] c3",
+      "repo ology-collect [dev] c1",
+      "repo ology-dependencies [dev] c2",
     ]);
   });
 

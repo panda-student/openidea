@@ -7,6 +7,8 @@ import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from "rea
 import clsx from "clsx";
 import { Checkbox, IconButton, Input, Select as UiSelect, type SelectOption, T } from "@/ui";
 import { tx, useTx } from "@/platform/i18n";
+import { ColorPicker, rememberColor } from "@/ui/ColorPicker";
+import { fromOpaqueHex, toHex6 } from "@/ui/colorPickerValues";
 import { choosePath } from "@/platform/choosePath";
 import { isTauri } from "@/platform/ipc";
 import { highlightIndices } from "../model/pages";
@@ -62,7 +64,9 @@ export function Section({
           <span className={styles.sectionRule} aria-hidden />
         </div>
       )}
-      <FormGroup className={clsx(styles.sectionBody, stackFields && styles.stackFields)}>{children}</FormGroup>
+      <FormGroup className={clsx(styles.sectionBody, !title && styles.untitled, stackFields && styles.stackFields)}>
+        {children}
+      </FormGroup>
     </section>
   );
 }
@@ -217,6 +221,7 @@ export interface SelectProps<V extends string> {
   onChange: (value: V) => void;
   disabled?: boolean;
   onPreview?: (value: V | null) => void;
+  alignDetails?: boolean;
   className?: string;
   "aria-label"?: string;
 }
@@ -227,6 +232,7 @@ export function Select<V extends string>({
   onChange,
   disabled,
   onPreview,
+  alignDetails,
   className,
   ...aria
 }: SelectProps<V>) {
@@ -237,6 +243,7 @@ export function Select<V extends string>({
       onChange={onChange}
       disabled={disabled}
       onPreview={onPreview}
+      alignDetails={alignDetails}
       className={clsx(styles.select, className)}
       aria-label={aria["aria-label"]}
     />
@@ -250,13 +257,23 @@ export interface ColorSwatchesProps {
   onChange: (value: string) => void;
   /** Offer a custom colour picker + hex field. */
   allowCustom?: boolean;
+  useColorPicker?: boolean;
   "aria-label"?: string;
 }
 
-export function ColorSwatches({ value, presets, onChange, allowCustom = true, ...aria }: ColorSwatchesProps) {
+export function ColorSwatches({
+  value,
+  presets,
+  onChange,
+  allowCustom = true,
+  useColorPicker = false,
+  ...aria
+}: ColorSwatchesProps) {
   const current = value.toLowerCase();
   const isPreset = presets.some((p) => p.value.toLowerCase() === current);
   const [hex, setHex] = useState<string | null>(null);
+  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+  const initial = useColorPicker ? fromOpaqueHex(value) : null;
   const hexText = hex ?? (isPreset ? "" : value);
   const hexInvalid = hex !== null && hex !== "" && !HEX_COLOR.test(hex);
   return (
@@ -278,7 +295,41 @@ export function ColorSwatches({ value, presets, onChange, allowCustom = true, ..
           </button>
         );
       })}
-      {allowCustom && (
+      {allowCustom && initial && (
+        <>
+          <button
+            type="button"
+            className={clsx(styles.swatch, styles.custom, !isPreset && styles.swatchOn)}
+            aria-label={isPreset ? tx("Custom colour") : `${tx("Custom colour")} ${value}`}
+            aria-pressed={!isPreset}
+            aria-haspopup="dialog"
+            aria-expanded={!!anchor}
+            title={tx("Custom colour")}
+            onClick={(event) => {
+              event.currentTarget.focus();
+              setAnchor(anchor ? null : event.currentTarget);
+            }}
+          >
+            <span className={styles.swatchColor} style={!isPreset ? { background: value } : undefined} />
+          </button>
+          {anchor && (
+            <ColorPicker
+              anchor={anchor}
+              initial={initial}
+              opaque
+              onFinish={(commit, color) => {
+                setAnchor(null);
+                const next = toHex6(color);
+                if (commit && next !== toHex6(initial)) {
+                  rememberColor(color);
+                  onChange(next);
+                }
+              }}
+            />
+          )}
+        </>
+      )}
+      {allowCustom && !useColorPicker && (
         <>
           <label
             className={clsx(styles.swatch, styles.custom, !isPreset && styles.swatchOn)}
@@ -449,6 +500,7 @@ export function GlobListEditor({
         )}
         {rows.map((glob, i) => (
           <li
+            // oxlint-disable-next-line react/no-array-index-key -- globs can repeat; position is the identity
             key={i}
             id={`${listId}-${i}`}
             role="option"
@@ -530,17 +582,26 @@ export function SettingSelect<V extends string>({
   hint,
   options,
   disabled,
+  alignDetails,
 }: {
   k: string;
   label: string;
   hint?: ReactNode;
   options: readonly SelectOption<V>[];
   disabled?: boolean;
+  alignDetails?: boolean;
 }) {
   const [value, set] = useSetting<V>(k);
   return (
     <Row label={label} hint={hint} disabled={disabled}>
-      <Select<V> value={value} options={options} onChange={set} disabled={disabled} aria-label={label} />
+      <Select<V>
+        alignDetails={alignDetails}
+        value={value}
+        options={options}
+        onChange={set}
+        disabled={disabled}
+        aria-label={label}
+      />
     </Row>
   );
 }

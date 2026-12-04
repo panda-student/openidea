@@ -22,7 +22,7 @@ import {
   selectableText,
   T,
 } from "@/ui";
-import { basename, relativePath, useProject } from "@/platform/project";
+import { basename, relativeDir, relativePath, useProject } from "@/platform/project";
 import {
   closePopup,
   updatePopup,
@@ -36,12 +36,14 @@ import { DOC_MIN_HEIGHT, DOC_MIN_WIDTH, loadDocSize, saveDocSize, useDocWindow }
 import { DocView, DomContent } from "./DocView";
 import { renderCode } from "./markdown";
 import { describeSummary } from "./workspaceEdit";
+import { searchInComments, setSearchInComments } from "./renameOptions";
 import { useUsagesStatus } from "./navigation";
 import styles from "./Popups.module.css";
 import fieldsetStyles from "@/ui/DialogFieldset.module.css";
 import { tx } from "@/platform/i18n";
 import { executeAction } from "@/platform/actions";
 import { useRowHeight } from "@/ui/density";
+import { FilePreviewPopup } from "./FilePreviewPopup";
 
 export function BulbIcon({ fix }: { fix?: boolean }) {
   return <Icon name={fix ? "bulb-fix" : "bulb"} size={16} className={styles.bulb} />;
@@ -70,7 +72,11 @@ function ListPreviewPanel({
       ) : (
         <pre className={styles.diff}>
           {preview.lines.map((l, i) => (
-            <div key={i} className={clsx(styles.diffLine, styles[`diff-${l.kind}`])}>
+            <div
+              // oxlint-disable-next-line react/no-array-index-key -- diff lines repeat; position is the identity
+              key={i}
+              className={clsx(styles.diffLine, styles[`diff-${l.kind}`])}
+            >
               {l.kind === "gap" ? "⋯" : l.text || " "}
             </div>
           ))}
@@ -112,14 +118,10 @@ function ListPopup({ popup }: { popup: Extract<LspPopup, { kind: "list" }> }) {
   const [query, setQuery] = useState("");
   const rows = useMemo(() => listPopupRows(popup.items, query), [popup.items, query]);
   const firstEnabled = rows.findIndex((row) => row.kind === "action" && !row.item.disabled);
-  const [active, setActive] = useState(firstEnabled);
-  const clamped = Math.min(active, rows.length - 1);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const selected = rows.findIndex((row) => row.kind === "action" && row.item.id === activeId);
   const activeIndex =
-    rows[clamped]?.kind === "action"
-      ? clamped
-      : firstEnabled >= 0
-        ? firstEnabled
-        : firstSelectable(rows, isListSection);
+    selected >= 0 ? selected : firstEnabled >= 0 ? firstEnabled : firstSelectable(rows, isListSection);
   const activeRow = rows[activeIndex];
   const activeItem = activeRow?.kind === "action" ? activeRow.item : undefined;
   const showIcons = !popup.compact || popup.items.some((item) => item.icon || item.symbol);
@@ -183,11 +185,11 @@ function ListPopup({ popup }: { popup: Extract<LspPopup, { kind: "list" }> }) {
       if (item) activate(item);
     } else if (e.key === "Backspace" && query) {
       setQuery(query.slice(0, -1));
-      setActive(-1);
+      setActiveId(null);
       e.preventDefault();
     } else if (e.key.length === 1 && !(e.key === " " && !query)) {
       setQuery(query + e.key);
-      setActive(-1);
+      setActiveId(null);
       e.preventDefault();
     }
   };
@@ -297,7 +299,10 @@ function ListPopup({ popup }: { popup: Extract<LspPopup, { kind: "list" }> }) {
               row.kind === "section" && row.label ? <T>{row.label}</T> : <span className={styles.listDivider} />
             }
             activeIndex={activeIndex}
-            onActiveChange={setActive}
+            onActiveChange={(index) => {
+              const row = rows[index];
+              setActiveId(row?.kind === "action" ? row.item.id : null);
+            }}
             hoverSelects
             autoFocus
             aria-label={popup.title}
@@ -475,6 +480,7 @@ function RenamePopup({ popup }: { popup: Extract<LspPopup, { kind: "rename" }> }
 
 function SymbolRenameDialog({ popup }: { popup: Extract<LspPopup, { kind: "symbolRename" }> }) {
   const [value, setValue] = useState(popup.initial);
+  const [comments, setComments] = useState(searchInComments);
   const field = useId();
   const name = value.trim();
   return (
@@ -492,6 +498,7 @@ function SymbolRenameDialog({ popup }: { popup: Extract<LspPopup, { kind: "symbo
           disabled: !name,
           onClick: () => {
             closePopup();
+            if (popup.commentsOption) setSearchInComments(comments);
             popup.onSubmit(name);
           },
         },
@@ -514,6 +521,11 @@ function SymbolRenameDialog({ popup }: { popup: Extract<LspPopup, { kind: "symbo
             onChange={(e) => setValue(e.target.value)}
             invalid={!name}
           />
+          {popup.commentsOption && (
+            <div className={styles.symbolRenameOption}>
+              <Checkbox checked={comments} onChange={setComments} label="Search in comments and strings" />
+            </div>
+          )}
           {popup.note && <div className={styles.symbolRenameNote}>{popup.note}</div>}
         </div>
       </div>
@@ -703,6 +715,7 @@ function PreviewDialog({ popup }: { popup: Extract<LspPopup, { kind: "preview" }
   const root = useProject((s) => s.project?.root ?? "");
   const { summary } = popup;
   const [initialSize] = useState(loadPreviewSize);
+  const [excluded, setExcluded] = useState<ReadonlySet<number>>(new Set<number>());
   return (
     <Dialog
       open
@@ -724,7 +737,7 @@ function PreviewDialog({ popup }: { popup: Extract<LspPopup, { kind: "preview" }
           autoFocus: true,
           onClick: () => {
             closePopup();
-            popup.onConfirm();
+            popup.onConfirm(excluded);
           },
         },
         { label: "Cancel", role: "cancel" },
@@ -743,13 +756,13 @@ function PreviewDialog({ popup }: { popup: Extract<LspPopup, { kind: "preview" }
           className={clsx(styles.previewList, styles.previewOccurrences, popup.renameThemeClasses)}
           aria-label={tx("Occurrences")}
         >
-          {popup.occurrences.map((o, i) => {
+          {popup.occurrences.map((o) => {
             const lead = o.text.length - o.text.trimStart().length;
             const text = o.text.trim();
             const from = Math.max(0, o.from - lead);
             const to = Math.max(from, Math.min(text.length, o.to - lead));
             return (
-              <li key={i} className={styles.previewRow}>
+              <li key={`${o.line}:${o.from}:${o.to}`} className={styles.previewRow}>
                 <span className={styles.previewLine}>{o.line + 1}</span>
                 <span className={styles.previewCode}>
                   {text.slice(0, from)}
@@ -762,26 +775,72 @@ function PreviewDialog({ popup }: { popup: Extract<LspPopup, { kind: "preview" }
         </ul>
       ) : (
         <ul data-testid="refactor-preview" className={styles.previewList} aria-label={tx("Changes")}>
-          {summary.entries.map((e) => (
-            <li key={e.path} className={styles.previewRow}>
-              <Icon name={fileIconName(basename(e.path), e.path)} size={14} className={styles.itemIcon} />
-              <span className={styles.previewName} title={relativePath(root, e.path)}>
-                {basename(e.path)}
-              </span>
-              <span className={styles.previewPath} title={relativePath(root, e.path)}>
-                {relativePath(root, e.path)}
-              </span>
-              <span className={styles.spacer} />
-              {e.operation === "rename" && e.to && <span className={styles.previewOp}>→ {basename(e.to)}</span>}
-              {e.operation && e.operation !== "rename" && <span className={styles.previewOp}>{e.operation}</span>}
-              {e.edits > 0 && (
-                <span className={styles.previewCount}>
-                  {e.edits} {e.edits === 1 ? "occurrence" : "occurrences"}
+          {summary.entries.map((e) => {
+            const name = basename(e.path);
+            const directory = relativeDir(root, e.path);
+            return (
+              <li key={e.path} className={styles.previewRow}>
+                <Icon name={fileIconName(name, e.path)} size={14} className={styles.itemIcon} />
+                <span className={styles.previewFile} title={relativePath(root, e.path)}>
+                  <span className={styles.previewName}>{name}</span>
+                  {directory && (
+                    <span className={styles.previewDirectory}>
+                      <bdi>{directory}</bdi>
+                    </span>
+                  )}
                 </span>
-              )}
-            </li>
-          ))}
+                {e.operation === "rename" && e.to && (
+                  <span className={styles.previewOp} title={relativePath(root, e.to)}>
+                    → {basename(e.to)}
+                  </span>
+                )}
+                {e.operation && e.operation !== "rename" && (
+                  <span className={styles.previewOp}>{e.operation === "create" ? tx("create") : tx("delete")}</span>
+                )}
+                {e.edits > 0 && (
+                  <span className={styles.previewCount}>
+                    {e.edits === 1 ? tx("1 occurrence") : tx`${e.edits} occurrences`}
+                  </span>
+                )}
+              </li>
+            );
+          })}
         </ul>
+      )}
+      {popup.textMatches && (
+        <>
+          <div className={styles.previewSummary}>
+            <T>Non-code usages</T>
+          </div>
+          <ul className={clsx(styles.previewMatches, popup.renameThemeClasses)} aria-label={tx("Non-code usages")}>
+            {popup.textMatches.map((m, i) => (
+              <li key={`${m.path}:${m.line}:${m.from}`} className={styles.previewRow}>
+                <Checkbox
+                  className={styles.previewMatchRow}
+                  checked={!excluded.has(i)}
+                  onChange={(on) => {
+                    const next = new Set(excluded);
+                    if (on) next.delete(i);
+                    else next.add(i);
+                    setExcluded(next);
+                  }}
+                  label={
+                    <>
+                      <span className={styles.previewLocation} title={relativePath(root, m.path)}>
+                        {basename(m.path)}:{m.line + 1}
+                      </span>
+                      <span className={styles.previewCode}>
+                        {m.text.slice(0, m.from).trimStart()}
+                        <mark className={styles.previewMatch}>{m.text.slice(m.from, m.to)}</mark>
+                        {m.text.slice(m.to)}
+                      </span>
+                    </>
+                  }
+                />
+              </li>
+            ))}
+          </ul>
+        </>
       )}
     </Dialog>
   );
@@ -791,6 +850,7 @@ function PreviewDialog({ popup }: { popup: Extract<LspPopup, { kind: "preview" }
 function ReformatDialog({ popup }: { popup: Extract<LspPopup, { kind: "reformat" }> }) {
   const [selectionOnly, setSelectionOnly] = useState(popup.hasSelection && popup.initial.selectionOnly);
   const [optimizeImports, setOptimizeImports] = useState(popup.canOptimizeImports && popup.initial.optimizeImports);
+  const [rearrange, setRearrange] = useState(popup.canRearrange && popup.initial.rearrange);
   return (
     <Dialog
       open
@@ -804,7 +864,7 @@ function ReformatDialog({ popup }: { popup: Extract<LspPopup, { kind: "reformat"
           autoFocus: true,
           onClick: () => {
             closePopup();
-            popup.onRun({ selectionOnly, optimizeImports });
+            popup.onRun({ selectionOnly, optimizeImports, rearrange });
           },
         },
         { label: "Cancel", role: "cancel" },
@@ -839,6 +899,12 @@ function ReformatDialog({ popup }: { popup: Extract<LspPopup, { kind: "reformat"
             onChange={setOptimizeImports}
             label="Optimize imports"
           />
+          <Checkbox
+            checked={rearrange && !selectionOnly}
+            disabled={!popup.canRearrange || selectionOnly}
+            onChange={setRearrange}
+            label="Rearrange entries"
+          />
         </fieldset>
       </div>
     </Dialog>
@@ -870,7 +936,7 @@ function ImportsOnPasteDialog({ popup }: { popup: Extract<LspPopup, { kind: "imp
         <div className={styles.pasteImportList}>
           {popup.imports.map((label, i) => (
             <Checkbox
-              key={i}
+              key={label}
               label={label}
               checked={selected.includes(i)}
               onChange={(checked) =>
@@ -913,6 +979,8 @@ export function LspPopups() {
       return <DocPopup key={seq} popup={popup} />;
     case "definition":
       return <DefinitionPopup key={seq} popup={popup} />;
+    case "filePreview":
+      return <FilePreviewPopup key={seq} popup={popup} />;
     case "preview":
       return <PreviewDialog key={seq} popup={popup} />;
     case "reformat":

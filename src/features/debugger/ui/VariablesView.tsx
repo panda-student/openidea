@@ -1,5 +1,5 @@
 /** Lazy variables tree (scopes, locals, watches, evaluation results). */
-import { writeClipboardText } from "@/platform/clipboard";
+import { readClipboardPlainText, writeClipboardText } from "@/platform/clipboard";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import clsx from "clsx";
 import { call, commands, type DebugSessionId, type Variable } from "@/platform/ipc";
@@ -10,6 +10,7 @@ import { resolveMonoFont } from "@/platform/fonts";
 import { useProject } from "@/platform/project";
 import { activeEditor } from "@/editor/api";
 import { notifications } from "@/workbench/contributions";
+import { executeAction } from "@/platform/actions";
 import { addFieldWatchpoint } from "../breakpoints/special";
 import { methodAt } from "../breakpoints/symbols";
 import {
@@ -52,6 +53,8 @@ interface VarNode {
   container: number;
   /** `value` is not computed yet; `reference` holds it as a single nameless variable. */
   lazy: boolean;
+  /** Where the value points to or is stored, for View Memory. */
+  memoryReference?: string | null;
 }
 
 function fromRoot(r: VarRoot): VarNode {
@@ -85,6 +88,7 @@ function fromRoot(r: VarRoot): VarNode {
         depth0: true,
         container: 0,
         lazy: !!r.variable?.lazy,
+        memoryReference: r.variable?.memoryReference,
       };
   }
 }
@@ -102,6 +106,7 @@ function fromVariable(key: string, v: Variable, container: number, depth0 = fals
     depth0,
     container,
     lazy: !!v.lazy,
+    memoryReference: v.memoryReference,
   };
 }
 
@@ -113,6 +118,7 @@ function toVariable(n: VarNode): Variable {
     variablesReference: n.reference,
     evaluateName: n.evaluateName,
     lazy: n.lazy,
+    memoryReference: n.memoryReference,
   };
 }
 
@@ -365,7 +371,8 @@ export function VariablesView({
   const canWatch = (n: VarNode) =>
     session != null && n.kind === "var" && n.container > 0 && sessionSupports("dataBreakpoints");
 
-  const copyValue = async (row: VarNode) => {
+  /** The text Copy Value puts on the clipboard, or `undefined` after reporting why it cannot be read. */
+  const fullValue = async (row: VarNode, failure: string) => {
     const node = await resolve(row);
     let text = node.value;
     const paused = session != null ? useDebug.getState().sessions[session] : undefined;
@@ -383,13 +390,36 @@ export function VariablesView({
           group: "run",
           level: "error",
           key: "debug.copyValue",
-          title: "Cannot copy the value",
+          title: failure,
           body: e instanceof Error ? e.message : String(e),
         });
-        return;
+        return undefined;
       }
     }
-    await writeClipboardText(text);
+    return text;
+  };
+
+  const copyValue = async (row: VarNode) => {
+    const text = await fullValue(row, "Cannot copy the value");
+    if (text !== undefined) await writeClipboardText(text);
+  };
+
+  const compareValueWithClipboard = async (row: VarNode) => {
+    // Read the clipboard on the click: the WebView allows it only right after a user gesture.
+    const read = readClipboardPlainText().catch(() => null);
+    const text = await fullValue(row, "Cannot compare the value");
+    if (text === undefined) return;
+    const clipboard = await read;
+    if (clipboard === null) {
+      notifications().notify({ group: "run", level: "info", title: "The clipboard could not be read" });
+      return;
+    }
+    await executeAction("diff.compareTexts", {
+      path: `debug-value:${row.key}`,
+      title: tx`Clipboard ↔ ${row.name}`,
+      left: { text: clipboard, label: tx("From Clipboard") },
+      right: { text, label: row.name },
+    });
   };
 
   const onContextMenu = (node: VarNode | null, _sel: Set<string>, e: React.MouseEvent) => {
@@ -408,6 +438,7 @@ export function VariablesView({
       items.push({ label: "View as Table", run: () => openTableView(tableExpression, session) });
     items.push(
       { label: "Copy Value", icon: "copy", run: () => void copyValue(node) },
+      { label: "Compare Value with Clipboard", icon: "diff", run: () => void compareValueWithClipboard(node) },
       { label: "Copy Name", run: () => void writeClipboardText(node.name) },
     );
 
@@ -422,6 +453,13 @@ export function VariablesView({
         run: () => void addWatchpointFor(session!, node),
       });
     if (watchActions.length) items.push({ kind: "separator" }, ...watchActions);
+    const memoryReference = node.memoryReference;
+    if (memoryReference && sessionSupports("readMemory"))
+      items.push({
+        label: "View Memory",
+        icon: "file-binary",
+        run: () => void executeAction("debug.viewMemory", memoryReference),
+      });
 
     items.push(
       { kind: "separator" },
@@ -467,6 +505,7 @@ export function VariablesView({
           editing?.key === n.key ? (
             <VarEditRow
               node={n}
+              changed={isChanged(n)}
               value={editing.value}
               error={editing.error}
               onChange={(value) => setEditing({ ...editing, value, error: null })}
@@ -558,6 +597,7 @@ function ValueDialog({
 
 function VarEditRow({
   node,
+  changed,
   value,
   error,
   onChange,
@@ -565,6 +605,7 @@ function VarEditRow({
   onCancel,
 }: {
   node: VarNode;
+  changed: boolean;
   value: string;
   error: string | null;
   onChange: (v: string) => void;
@@ -575,37 +616,36 @@ function VarEditRow({
   // the global "Escape → focus editor" binding (`!popupOpen`) from firing.
   useEffect(() => acquirePopup(), []);
   return (
-    <span className={styles.row}>
-      <span className={styles.name} title={node.name}>
-        {node.name}
+    <span className={clsx(styles.row, styles.editRow)} title={node.name}>
+      <VarPrefix node={node} changed={changed} />
+      <span className={styles.valueGroup}>
+        <input
+          className={clsx(styles.editInput, error && styles.editInvalid)}
+          value={value}
+          autoFocus
+          spellCheck={false}
+          autoComplete="off"
+          aria-label={`New value of ${node.name}`}
+          aria-invalid={!!error || undefined}
+          title={error ?? undefined}
+          onFocus={(e) => e.currentTarget.select()}
+          onChange={(e) => onChange(e.target.value)}
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onBlur={onCancel}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              onCommit();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              onCancel();
+            }
+          }}
+        />
+        {error && <span className={clsx(styles.error, styles.editError)}>{oneLine(error)}</span>}
       </span>
-      <span className={styles.eq}>=</span>
-      <input
-        className={clsx(styles.editInput, error && styles.editInvalid)}
-        value={value}
-        autoFocus
-        spellCheck={false}
-        autoComplete="off"
-        aria-label={`New value of ${node.name}`}
-        aria-invalid={!!error || undefined}
-        title={error ?? undefined}
-        onFocus={(e) => e.currentTarget.select()}
-        onChange={(e) => onChange(e.target.value)}
-        onClick={(e) => e.stopPropagation()}
-        onDoubleClick={(e) => e.stopPropagation()}
-        onBlur={onCancel}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === "Enter") {
-            e.preventDefault();
-            onCommit();
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            onCancel();
-          }
-        }}
-      />
-      {error && <span className={styles.error}>{error}</span>}
     </span>
   );
 }
@@ -614,6 +654,31 @@ function nodeIcon(node: VarNode): string {
   if (node.kind === "watch") return "eye";
   if (node.kind === "eval") return "evaluate-expression";
   return node.depth0 ? "variable" : "field";
+}
+
+function VarPrefix({ node, changed, showName = true }: { node: VarNode; changed: boolean; showName?: boolean }) {
+  const evaluation = node.kind === "eval";
+  return (
+    <>
+      <Icon name={nodeIcon(node)} size={16} className={styles.nodeIcon} />
+      {showName && (
+        <>
+          <span
+            className={clsx(
+              styles.name,
+              evaluation && styles.evalName,
+              node.kind === "var" && styles.varName,
+              changed && styles.changed,
+            )}
+            title={evaluation ? node.name : undefined}
+          >
+            {evaluation ? oneLine(node.name) : node.name}
+          </span>
+          <span className={styles.eq}>=</span>
+        </>
+      )}
+    </>
+  );
 }
 
 function VarRow({
@@ -655,26 +720,9 @@ function VarRow({
     );
   const kind = node.error ? null : classifyValue(node.value, node.typeName);
   const shown = shownValue(node.value, node.typeName);
-  const evaluation = node.kind === "eval";
   return (
     <span className={styles.row} title={node.name}>
-      <Icon name={nodeIcon(node)} size={16} className={styles.nodeIcon} />
-      {!shown.entry && (
-        <>
-          <span
-            className={clsx(
-              styles.name,
-              evaluation && styles.evalName,
-              node.kind === "var" && styles.varName,
-              changed && styles.changed,
-            )}
-            title={evaluation ? node.name : undefined}
-          >
-            {evaluation ? oneLine(node.name) : node.name}
-          </span>
-          <span className={styles.eq}>=</span>
-        </>
-      )}
+      <VarPrefix node={node} changed={changed} showName={!shown.entry} />
       {node.error ? (
         <span className={styles.error}>{oneLine(node.error)}</span>
       ) : (

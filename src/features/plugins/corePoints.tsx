@@ -3,10 +3,15 @@
  * secrets, endpoints), shared by the workbench and the Settings window without
  * pulling in CodeMirror-backed plugin editors.
  */
-import { registerEndpointProvider, registerSearchCategory, type EndpointEntry } from "@/workbench/contributions";
+import {
+  registerEndpointProvider,
+  registerSearchCategory,
+  useSettingsPages,
+  type EndpointEntry,
+} from "@/workbench/contributions";
 import type { PluginInfo, ThemeDef } from "@/bindings";
 import { pluginIconName } from "./pluginIcon";
-import { registerAction } from "@/platform/actions";
+import { executeAction, registerAction } from "@/platform/actions";
 import { tx } from "@/platform/i18n";
 import { addContributedTheme, pluginThemeRef } from "@/platform/themes";
 import { currentThemeChoice, setTheme, useThemeOverride } from "@/workbench/theme";
@@ -18,6 +23,7 @@ import { SecretsDetails, type SecretDecl } from "./secrets";
 import { pluginSettingsPageId } from "./settings";
 import { pluginsBackend } from "./backend";
 import { isLive, runPluginCommand, usePlugins } from "./store";
+import { focusedViewItem } from "./views/PluginView";
 import styles from "./PluginsPage.module.css";
 
 /** Unpacks an action argument: a bare path, or a menu's `{ path, paths }`. */
@@ -121,16 +127,32 @@ interface IconThemeDecl {
   icons: number;
 }
 
-function IconThemesDetails({ plugin, items }: { plugin: PluginInfo; items: UiItem<IconThemeDecl>[] }) {
+const iconThemeSettingsPage = (pluginId: string, themeId: string) =>
+  `${pluginSettingsPageId(pluginId)}.${themeId.replace(/\./g, "-")}`;
+
+export function IconThemesDetails({ plugin, items }: { plugin: PluginInfo; items: UiItem<IconThemeDecl>[] }) {
   const selected = useSelectedIconTheme();
+  // Theme pages register once the theme's details load, so the link follows the registry.
+  const pages = useSettingsPages((s) => s.pages);
   return (
     <ul className={styles.items}>
       {items.map(({ decl: t }) => {
         const key = iconThemeKey(plugin.id, t.id);
+        const settingsPage = iconThemeSettingsPage(plugin.id, t.id);
         return (
           <li key={t.id} className={styles.item}>
             <span className={styles.itemMain}>{t.label}</span>
             <span className={styles.muted}>{tx`${t.icons} icons`}</span>
+            {pages.has(settingsPage) && (
+              <Button
+                size="small"
+                variant="ghost"
+                onClick={() => void executeAction("file.settings", settingsPage)}
+                aria-label={tx`Settings for icon theme ${t.label}`}
+              >
+                <T>Settings…</T>
+              </Button>
+            )}
             {selected === key ? (
               <Button size="small" variant="secondary" onClick={() => void selectIconTheme(null)}>
                 <T>Use Default Icons</T>
@@ -190,8 +212,11 @@ function providePluginEndpoints(pluginId: string): () => void {
 /** Registers the editor-free UI points (commands, themes, icon themes, secrets, endpoints, search categories). */
 export function defineCoreUiPoints(): () => void {
   const disposers = [
+    // Read by the backend (or straight from the store) only: defined so their items aren't reported as unknown.
     defineUiPoint("mcpTools", {}),
     defineUiPoint("serverCommands", {}),
+    defineUiPoint("runConfigurations", {}),
+    defineUiPoint("locales", {}),
     defineUiPoint<{ id: string; title: string }>("searchCategories", {
       project: ({ pluginId, decl }) => {
         let active = true;
@@ -244,7 +269,8 @@ export function defineCoreUiPoints(): () => void {
           keywords: ["plugin", plugin.name, pluginId],
           description: tx`From plugin ${plugin.name}`,
           run: async ({ arg }: { arg?: unknown }) => {
-            const [path, paths] = commandArgs(arg);
+            // A shortcut passes nothing: the plugin's focused view supplies its selected item.
+            const [path, paths] = commandArgs(arg ?? focusedViewItem(pluginId, action.id));
             await runPluginCommand(pluginId, decl.id, path, paths);
           },
         };
@@ -286,7 +312,7 @@ export function defineCoreUiPoints(): () => void {
           id: decl.id,
           label: decl.label,
           origin: plugin.name,
-          settingsPage: `${pluginSettingsPageId(pluginId)}.${decl.id.replace(/\./g, "-")}`,
+          settingsPage: iconThemeSettingsPage(pluginId, decl.id),
         }),
       Details: IconThemesDetails,
     }),

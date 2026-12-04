@@ -14,8 +14,10 @@ vi.mock("@/editor/refactor", () => ({
 }));
 
 const { MemoryFs, setProjectFsForTests } = await import("./fs");
-const { DEFAULT_TREE_OPTIONS, buildModel, visibleInfo, withExtraRoots } = await import("./model");
-const { currentModel, initProjectTree, loadDir, revealPath, useProjectTree } = await import("./store");
+const { DEFAULT_TREE_OPTIONS, buildModel, isLibKey, pathOfKey, visibleInfo, withExtraRoots } = await import("./model");
+const { menuGroupContext } = await import("./contextMenu");
+const { currentModel, initProjectTree, isReadOnlyPath, loadDir, revealPath, setViewMode, useProjectTree } =
+  await import("./store");
 const { beginRename, commitEditing, deleteSelection } = await import("./operations");
 
 const entry = (path: string, kind: "file" | "dir" = "file"): FileEntry => ({
@@ -50,6 +52,45 @@ describe("withExtraRoots", () => {
     expect(m.keyOfPath.get("/data/scratches/scratch.java")).toBe("/data/scratches/scratch.java");
     // The base model is untouched.
     expect(base.roots).toHaveLength(1);
+  });
+
+  it("shows a file node that expands, with virtual leaves that are never files", () => {
+    const base = buildModel({ path: "/p", name: "proj" }, new Map(), DEFAULT_TREE_OPTIONS);
+    const m = withExtraRoots(
+      base,
+      [
+        {
+          id: "sln",
+          label: "Solution",
+          icon: "x",
+          children: [
+            {
+              label: "App",
+              icon: "x",
+              path: "/s/App/App.csproj",
+              file: true,
+              children: [
+                {
+                  id: "deps",
+                  label: "Dependencies",
+                  icon: "x",
+                  children: [{ label: "Pkg", detail: "1.0", icon: "x", leaf: true }],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      new Map(),
+      DEFAULT_TREE_OPTIONS,
+    );
+    const app = m.children.get("\0group:sln")![0]!;
+    expect([app.label, app.dir, app.path]).toEqual(["App", false, "/s/App/App.csproj"]);
+    expect(menuGroupContext([app])).toEqual({ paths: ["/s/App/App.csproj"], dirs: [false] });
+    const deps = m.children.get(app.key)![0]!;
+    expect(deps.group).toBe(true);
+    const pkg = m.children.get(deps.key)![0]!;
+    expect([pkg.label, pkg.detail, pkg.dir, pkg.group]).toEqual(["Pkg", "1.0", false, true]);
   });
 
   it("returns the model itself without extra roots", () => {
@@ -270,5 +311,283 @@ describe("library reveal root selection", () => {
 
     expect(revealPath("jar:file:///C:/m2/a.jar!/x/A.class")).toBe(true);
     expect(useProjectTree.getState().revealRequest?.path).toBe("C:/m2/a.jar!/x/A.class");
+  });
+});
+
+describe("withExtraRoots file leaves", () => {
+  const listings = new Map([
+    ["/p", [entry("/p/App.csproj"), entry("/p/src", "dir")]],
+    ["/p/src", [entry("/p/src/App.csproj"), entry("/p/src/lib.cs")]],
+  ]);
+  const base = () => buildModel({ path: "/p", name: "proj" }, listings, DEFAULT_TREE_OPTIONS);
+
+  it("shows a contributed file leaf beside the same file in its folder", () => {
+    const m = withExtraRoots(
+      base(),
+      [
+        {
+          id: "dotnetSolution:/p/App.sln",
+          label: "Solution 'App'",
+          icon: "project-dotnet",
+          beforeProject: true,
+          children: [{ label: "App", icon: "project-dotnet", path: "/p/src/App.csproj", file: true }],
+        },
+      ],
+      listings,
+      DEFAULT_TREE_OPTIONS,
+    );
+    // beforeProject lists the group above the project, like a gradle module group.
+    expect(m.roots.map((r) => [r.label, r.root, r.group])).toEqual([
+      ["Solution 'App'", true, true],
+      ["proj", true, undefined],
+    ]);
+    const leaf = m.children.get(m.roots[0]!.key)![0]!;
+    expect([leaf.label, leaf.dir, leaf.path, leaf.entry]).toEqual(["App", false, "/p/src/App.csproj", null]);
+    // Namespaced key: the same file shows in its folder and `pathOfKey` resolves the real path.
+    expect(isLibKey(leaf.key)).toBe(true);
+    expect(pathOfKey(leaf.key)).toBe("/p/src/App.csproj");
+    const inFolder = m.byKey.get("/p/src/App.csproj")!;
+    expect(inFolder.dir).toBe(false);
+    expect(leaf.key).not.toBe(inFolder.key);
+    expect(m.children.get("/p/src")!.map((n) => n.label)).toContain("App.csproj");
+    expect(m.keyOfPath.get("/p/src/App.csproj")).toBe("/p/src/App.csproj");
+  });
+
+  it("shows a standalone file leaf as a root of its own", () => {
+    const m = withExtraRoots(
+      base(),
+      [
+        {
+          id: "dotnetProject:/p/App.csproj",
+          label: "App",
+          icon: "project-dotnet",
+          path: "/p/App.csproj",
+          file: true,
+        },
+      ],
+      listings,
+      DEFAULT_TREE_OPTIONS,
+    );
+    const leaf = m.roots[1]!;
+    expect([leaf.label, leaf.dir, leaf.root, leaf.group]).toEqual(["App", false, true, undefined]);
+    expect(pathOfKey(leaf.key)).toBe("/p/App.csproj");
+    expect(m.children.get("/p")!.map((n) => n.label)).toContain("App.csproj");
+    expect(m.keyOfPath.get("/p/App.csproj")).toBe("/p/App.csproj");
+  });
+
+  it("resolves a virtual leaf's menu context like a real file node", () => {
+    const m = withExtraRoots(
+      base(),
+      [
+        {
+          id: "dotnetSolution:/p/App.sln",
+          label: "Solution 'App'",
+          icon: "project-dotnet",
+          children: [{ label: "App", icon: "project-dotnet", path: "/p/src/App.csproj", file: true }],
+        },
+      ],
+      listings,
+      DEFAULT_TREE_OPTIONS,
+    );
+    const leaf = m.children.get(m.roots[1]!.key)![0]!;
+    const inFolder = m.byKey.get("/p/src/App.csproj")!;
+    // What contributed menu groups (run/debug, build/restore/clean) see.
+    expect(menuGroupContext([leaf])).toEqual({ paths: ["/p/src/App.csproj"], dirs: [false] });
+    expect(menuGroupContext([leaf])).toEqual(menuGroupContext([inFolder]));
+  });
+});
+
+describe("project view with a solution group of file leaves", () => {
+  let unregister = () => {};
+  beforeEach(() => {
+    localStorage.clear();
+    const fs = new MemoryFs({ "/p/App.sln": "x", "/p/src/App.csproj": "x", "/p/src/Program.cs": "x" }, "/p");
+    setProjectFsForTests(fs, "/p");
+    initProjectTree("/p", "proj");
+    unregister = registerProjectViewRoot({
+      id: "dotnetSolution:/p/App.sln",
+      label: "Solution 'App'",
+      icon: "project-dotnet",
+      beforeProject: true,
+      children: [{ label: "App", icon: "project-dotnet", path: "/p/src/App.csproj", file: true }],
+    });
+  });
+  afterEach(() => {
+    unregister();
+    setProjectFsForTests(null);
+    initProjectTree(null);
+  });
+
+  it("lists the solution above the project with its leaf resolving like the real file", async () => {
+    await loadDir("/p");
+    await loadDir("/p/src");
+    const model = currentModel();
+    expect(model.roots.map((r) => r.label)).toEqual(["Solution 'App'", "proj"]);
+    const leaf = model.children.get(model.roots[0]!.key)![0]!;
+    expect([leaf.dir, leaf.path]).toEqual([false, "/p/src/App.csproj"]);
+    expect(pathOfKey(leaf.key)).toBe("/p/src/App.csproj");
+    expect(menuGroupContext([leaf])).toEqual(menuGroupContext([model.byKey.get("/p/src/App.csproj")!]));
+    expect(model.keyOfPath.get("/p/src/App.csproj")).toBe("/p/src/App.csproj");
+  });
+});
+
+describe("solution project folders with Dependencies, bin/obj exclusion, and Select Opened File", () => {
+  let unregister = () => {};
+  const deps = {
+    id: "dependencies",
+    label: "Dependencies",
+    icon: "library",
+    children: [
+      {
+        id: "packages",
+        label: "Packages",
+        icon: "package",
+        children: [{ label: "Serilog", detail: "4.0.0", icon: "package", leaf: true }],
+      },
+    ],
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    const fs = new MemoryFs(
+      {
+        "/p/App.sln": "x",
+        "/p/README.md": "readme",
+        "/p/src/App/App.csproj": "<Project />",
+        "/p/src/App/Program.cs": "class Program {}",
+        "/p/src/App/Models/Order.cs": "class Order {}",
+        "/p/src/App/bin/Debug/App.dll": "bin",
+        "/p/src/App/obj/project.assets.json": "obj",
+      },
+      "/p",
+    );
+    setProjectFsForTests(fs, "/p");
+    initProjectTree("/p", "proj");
+    unregister = registerProjectViewRoot({
+      id: "dotnetSolution:/p/App.sln",
+      label: "Solution 'App'",
+      icon: "project-dotnet",
+      menuPath: "/p/App.sln",
+      beforeProject: true,
+      children: [
+        {
+          id: "folder:Services",
+          label: "Services",
+          icon: "folder",
+          children: [
+            {
+              id: "dotnetProject:/p/src/App/App.csproj",
+              label: "App",
+              icon: "project-dotnet",
+              path: "/p/src/App",
+              menuPath: "/p/src/App/App.csproj",
+              excludeNames: ["bin", "obj"],
+              children: [deps],
+            },
+            { label: "README.md", icon: "file", path: "/p/README.md", file: true },
+          ],
+        },
+      ],
+    });
+  });
+
+  afterEach(() => {
+    setViewMode("project");
+    unregister();
+    setProjectFsForTests(null);
+    initProjectTree(null);
+  });
+
+  it("defers loading until expanded, then shows Dependencies first and omits bin and obj", async () => {
+    const initial = currentModel();
+    const sln = initial.roots[0]!;
+    const folder = initial.children.get(sln.key)![0]!;
+    const app = initial.children.get(folder.key)![0]!;
+    expect([app.label, app.dir, app.path, app.readOnly]).toEqual(["App", true, "/p/src/App", undefined]);
+    expect(isLibKey(app.key)).toBe(true);
+    expect(pathOfKey(app.key)).toBe("/p/src/App");
+    expect(menuGroupContext([app])).toEqual({ paths: ["/p/src/App/App.csproj"], dirs: [false] });
+    // Before /p/src/App is loaded, expanding App marks it pending so the folder listing loads.
+    expect(initial.children.get(app.key)).toBeUndefined();
+    const infoBefore = visibleInfo(initial, new Set([sln.key, folder.key, app.key]));
+    expect(infoBefore.pending).toContain("/p/src/App");
+
+    await loadDir("/p");
+    await loadDir("/p/src");
+    await loadDir("/p/src/App");
+    const loaded = currentModel();
+    const kids = loaded.children.get(app.key)!;
+    expect(kids.map((k) => k.label)).toEqual(["Dependencies", "Models", "App.csproj", "Program.cs"]);
+    expect(kids[0]!.group).toBe(true);
+    const program = kids.find((k) => k.label === "Program.cs")!;
+    expect([program.dir, program.path, program.readOnly]).toEqual([false, "/p/src/App/Program.cs", undefined]);
+    expect(isReadOnlyPath(program.key)).toBe(false);
+    expect(isReadOnlyPath(program.path)).toBe(false);
+    // The plain folder tree below (where `src/App` compacts under key `/p/src`) still lists bin and obj.
+    expect(loaded.children.get("/p/src")!.map((k) => k.label)).toContain("bin");
+    expect(loaded.children.get("/p/src")!.map((k) => k.label)).toContain("obj");
+  });
+
+  it("reveals an opened file inside the solution tree via Select Opened File", async () => {
+    expect(revealPath("/p/src/App/Models/Order.cs")).toBe(true);
+    await vi.waitFor(() => {
+      const model = currentModel();
+      const key = model.keyOfPath.get("/p/src/App/Models/Order.cs");
+      expect(key).toBeDefined();
+      expect(isLibKey(key!)).toBe(true);
+      expect(pathOfKey(key!)).toBe("/p/src/App/Models/Order.cs");
+      expect(visibleInfo(model, useProjectTree.getState().expanded).visible.has(key!)).toBe(true);
+    });
+  });
+
+  it("falls back to the folder tree for excluded bin/obj files, non-project files, and Project Files mode", async () => {
+    expect(revealPath("/p/src/App/bin/Debug/App.dll")).toBe(true);
+    await vi.waitFor(() => {
+      const model = currentModel();
+      const key = model.keyOfPath.get("/p/src/App/bin/Debug/App.dll");
+      expect(key).toBe("/p/src/App/bin/Debug/App.dll");
+      expect(visibleInfo(model, useProjectTree.getState().expanded).visible.has(key!)).toBe(true);
+    });
+
+    expect(revealPath("/p/README.md")).toBe(true);
+    await vi.waitFor(() => {
+      const model = currentModel();
+      const key = model.keyOfPath.get("/p/README.md");
+      expect(key).toBe("/p/README.md");
+      expect(visibleInfo(model, useProjectTree.getState().expanded).visible.has(key!)).toBe(true);
+    });
+
+    setViewMode("projectFiles");
+    expect(revealPath("/p/src/App/Models/Order.cs")).toBe(true);
+    await vi.waitFor(() => {
+      const model = currentModel();
+      const key = model.keyOfPath.get("/p/src/App/Models/Order.cs");
+      expect(key).toBe("/p/src/App/Models/Order.cs");
+      expect(visibleInfo(model, useProjectTree.getState().expanded).visible.has(key!)).toBe(true);
+    });
+  });
+
+  it("reveals files inside a standalone project sitting at the repository root", async () => {
+    unregister();
+    const fs = new MemoryFs({ "/p/App.csproj": "<Project />", "/p/Program.cs": "class P {}" }, "/p");
+    setProjectFsForTests(fs, "/p");
+    initProjectTree("/p", "proj");
+    unregister = registerProjectViewRoot({
+      id: "dotnetProject:/p/App.csproj",
+      label: "App",
+      icon: "project-dotnet",
+      path: "/p",
+      menuPath: "/p/App.csproj",
+      beforeProject: true,
+      excludeNames: ["bin", "obj"],
+    });
+    expect(revealPath("/p/Program.cs")).toBe(true);
+    await vi.waitFor(() => {
+      const model = currentModel();
+      const key = model.keyOfPath.get("/p/Program.cs");
+      expect(key).toBeDefined();
+      expect(isLibKey(key!)).toBe(true);
+      expect(visibleInfo(model, useProjectTree.getState().expanded).visible.has(key!)).toBe(true);
+    });
   });
 });

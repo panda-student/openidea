@@ -12,6 +12,8 @@ import {
 import { usePlatform } from "@/platform/platformInfo";
 import { useProject } from "@/platform/project";
 import { applicationConfig, jvmModuleDir, jvmTestConfig } from "./application";
+import { frameworkFor } from "./testing";
+import { rerunFailedConfig } from "./testing/rerun";
 import { buildRows } from "./ConfigChooser";
 import { jdwpLaunch } from "./javaDebug";
 import { DELEGATED_DEBUG } from "./gradleRun";
@@ -65,6 +67,16 @@ describe("scanJvmTargets (Java)", () => {
       [],
     );
     expect(pick("class B {\n  void main() {}\n}", "B.java")).toEqual([[1, "main", "B", null, false]]);
+  });
+
+  it("a Java 25 compact source file's top-level main runs the file's implicit class", () => {
+    const src = "// Run: java Hi.java\nenum Day { MONDAY }\n\nvoid main() {\n  IO.println(Day.MONDAY);\n}\n";
+    expect(pick(src, "examples/Hi.java")).toEqual([[3, "main", "Hi", null, false]]);
+    expect(scanJvmTargets(src, "examples/Hi.java", false)[0]).toMatchObject({ instance: true, compact: true });
+    expect(pick("static void main(String[] args) {}\nvoid helper() {}", "Tool.java")).toEqual([
+      [0, "main", "Tool", null, false],
+    ]);
+    expect(pick("void helper() {}\nint main(String[] a) { return 0; }", "Tool.java")).toEqual([]);
   });
 
   it("finds JUnit tests, nested @Nested classes and multi-line annotations", () => {
@@ -264,15 +276,95 @@ describe("application configurations", () => {
     const file = cfg({
       id: "f",
       kind: "maven",
-      args: ["test", "-Dtest=OrderTest", "-Dsurefire.failIfNoSpecifiedTests=false"],
+      args: [
+        "test",
+        "-Dtest=OrderTest",
+        "-Dsurefire.failIfNoSpecifiedTests=false",
+        "-DskipTests=false",
+        "-Dmaven.test.skip=false",
+      ],
       isTest: true,
     });
     expect(jvmTestConfig(file, "a.OrderTest$Nested", "fails")).toMatchObject({
       name: "Nested.fails",
-      args: ["test", "-Dtest=a.OrderTest$Nested#fails", "-Dsurefire.failIfNoSpecifiedTests=false"],
+      args: [
+        "test",
+        "-Dtest=a.OrderTest$Nested#fails",
+        "-Dsurefire.failIfNoSpecifiedTests=false",
+        "-DskipTests=false",
+        "-Dmaven.test.skip=false",
+      ],
     });
     const gradle = cfg({ id: "g", kind: "gradle", args: ["test", "--tests", "*OrderTest"], isTest: true });
     expect(jvmTestConfig(gradle, "a.OrderTest", undefined)!.args).toEqual(["test", "--tests", "a.OrderTest"]);
+  });
+});
+
+describe("JUnit through OpenIDEA's runner (Maven › Run tests using)", () => {
+  const rel = "shop/src/test/java/a/OrderTest.java";
+  const jupiter = `package a;
+import org.junit.jupiter.api.Test;
+class OrderTest {
+  @Test
+  void adds() {}
+}`;
+  const junit4 = jupiter.replace("org.junit.jupiter.api.Test", "org.junit.Test");
+  const testng = jupiter.replace("org.junit.jupiter.api.Test", "org.testng.annotations.Test");
+  const maven = [cfg({ id: "maven:test", kind: "maven", args: ["test"], cwd: "shop", isTest: true })];
+  const gradle = [cfg({ id: "gradle:test", kind: "gradle", args: ["test"], cwd: "shop", isTest: true })];
+  const target = (src: string, name: string) =>
+    detectRunTargets(src, rel).find((t) => t.path.at(-1) === name || t.name === name)!;
+  const useTests = (runTestsUsing: "ide" | "maven" | undefined) =>
+    useProject.setState({
+      settings: runTestsUsing ? { languages: { java: { maven: { runTestsUsing } } } } : undefined,
+    } as never);
+  beforeEach(() => useTests(undefined));
+
+  it("runs a method or class of a Maven module with the runner on the test classpath, without Maven", () => {
+    expect(targetConfig(target(jupiter, "adds"), rel, maven, jupiter)).toMatchObject({
+      id: "junit:shop:a.OrderTest#adds",
+      name: "OrderTest.adds",
+      kind: "application",
+      command: "java",
+      args: ["-ea", "-cp", "${testClasspath}", "ai.openidea.junit.Runner", "a.OrderTest#adds"],
+      module: "shop",
+      cwd: "shop",
+      isTest: true,
+      debugAdapter: "java-debug",
+    });
+    expect(targetConfig(target(jupiter, "OrderTest"), rel, maven, jupiter)!.args.at(-1)).toBe("a.OrderTest");
+  });
+
+  it("runs JUnit 4 tests with the runner too", () => {
+    expect(targetConfig(target(junit4, "adds"), rel, maven, junit4)).toMatchObject({
+      kind: "application",
+      args: ["-ea", "-cp", "${testClasspath}", "ai.openidea.junit.Runner", "a.OrderTest#adds"],
+    });
+  });
+
+  it("keeps Surefire for the Maven setting, TestNG and Gradle", () => {
+    useTests("maven");
+    expect(targetConfig(target(jupiter, "adds"), rel, maven, jupiter)!.kind).toBe("maven");
+    expect(targetConfig(target(junit4, "adds"), rel, maven, junit4)!.kind).toBe("maven");
+    useTests("ide");
+    expect(targetConfig(target(testng, "adds"), rel, maven, testng)!.kind).toBe("maven");
+    expect(targetConfig(target(jupiter, "adds"), rel, gradle, jupiter)!.kind).toBe("gradle");
+  });
+
+  it("reports through the JVM parser, debugs with a waiting agent and reruns failed tests by selector", () => {
+    const config = targetConfig(target(jupiter, "OrderTest"), rel, maven, jupiter)!;
+    expect(frameworkFor(config)).toBe("jvm");
+    expect(jdwpLaunch(config)!.args).toEqual([JDWP_AGENT, ...config.args]);
+    const failed = rerunFailedConfig(config, [["a.OrderTest", "adds"], ["a.OrderTest$Nested", "b"], ["a.Other"]]);
+    expect((failed as RunConfig).args).toEqual([
+      "-ea",
+      "-cp",
+      "${testClasspath}",
+      "ai.openidea.junit.Runner",
+      "a.OrderTest#adds",
+      "a.OrderTest$Nested#b",
+      "a.Other",
+    ]);
   });
 });
 
@@ -642,6 +734,17 @@ describe("temporary configurations", () => {
     const used = adoptTemporary(applicationConfig({ className: "a.Main" }, "src/main/java/a/Main.java"));
     expect(used.name).toBe("Mine");
     expect(useRun.getState().temporary).toEqual([]);
+  });
+
+  it("leave the selected configuration alone when the run asks not to select (Maven / Gradle tool windows)", () => {
+    useRun.setState({ selectedId: "maven:spring-boot:run" });
+    const goal = cfg({ id: "maven:clean", kind: "maven", command: "./mvnw", args: ["clean"], cwd: "/p" });
+    adoptTemporary(goal, false);
+    expect(useRun.getState().selectedId).toBe("maven:spring-boot:run");
+    expect(useRun.getState().temporary).toEqual([goal.id]);
+    // The default still selects: editor-context runs rely on it.
+    const app = adoptTemporary(applicationConfig({ className: "a.Main" }, "src/main/java/a/Main.java"));
+    expect(useRun.getState().selectedId).toBe(app.id);
   });
 
   it("reuse a configuration of the same main class and module, whatever its id", () => {

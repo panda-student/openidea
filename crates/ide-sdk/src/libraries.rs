@@ -48,9 +48,13 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// `cargo metadata` / `go list` load the whole dependency graph.
 const GRAPH_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Prints the interpreter's library folders as JSON: `[stdlib, platstdlib, purelib, platlib]`.
-const PYTHON_PATHS: &str = "import json,sysconfig;p=sysconfig.get_paths();\
-print(json.dumps([p.get(k) for k in ('stdlib','platstdlib','purelib','platlib')]))";
+/// Prints the interpreter's library folders as two JSON lines: `[stdlib, platstdlib, purelib,
+/// platlib]`, then `sys.path`. On Debian and Ubuntu the system interpreter's `purelib` is the
+/// usually empty `/usr/local/lib/python3.X/dist-packages`; the packages apt installs, and the
+/// user's site-packages, are only on `sys.path` (#6042).
+const PYTHON_PATHS: &str = "import json,sys,sysconfig;p=sysconfig.get_paths();\
+print(json.dumps([p.get(k) for k in ('stdlib','platstdlib','purelib','platlib')]));\
+print(json.dumps([x for x in sys.path if isinstance(x,str) and x]))";
 
 const JAVA_MANIFESTS: &[&str] =
     &["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"];
@@ -143,7 +147,7 @@ pub fn project_libraries_stream(
                 // `exclude`) without its own keeps none, as RustRover leaves crates it doesn't attach.
                 let locked = workspace.canonicalize().unwrap_or_else(|_| workspace.clone()) != project
                     && !workspace.join("Cargo.lock").is_file();
-                let batch = rust_groups(&workspace, &settings, locked, cancel);
+                let batch = rust_groups(&workspace, &project, &settings, locked, cancel);
                 if !cancel.is_cancelled() && !batch.is_empty() {
                     on_groups(batch.clone());
                     groups.extend(batch);
@@ -231,7 +235,7 @@ fn library_project_roots(root: &Path, cancel: &CancellationToken) -> Vec<PathBuf
             members.extend(expand_members(&dir, &patterns, "Cargo.toml"));
         }
         if let Ok(work) = std::fs::read_to_string(dir.join("go.work")) {
-            members.extend(ide_run::go::work_modules(&work).into_iter().map(|path| dir.join(path)));
+            members.extend(ide_core::go::work_modules(&work).into_iter().map(|path| dir.join(path)));
         }
         roots.extend(
             members
@@ -384,22 +388,61 @@ fn tool(bin: Option<PathBuf>, name: &str) -> Option<PathBuf> {
 
 // ------------------------------------------------------------------ python
 
-fn python_groups(root: &Path, _project: &Path, s: &Settings, cancel: &CancellationToken) -> Vec<LibraryGroup> {
+fn python_groups(root: &Path, project: &Path, s: &Settings, cancel: &CancellationToken) -> Vec<LibraryGroup> {
     let Some(python) = crate::apply::python_interpreter(root, s) else { return Vec::new() };
     let mut files = vec![python.clone()];
     files.extend(crate::venv_of(&python).map(|v| v.join("pyvenv.cfg")));
-    cached_cancellable(root, "python", python.display().to_string(), &files, cancel, || {
-        python_libraries(&python, Some(root)).into_iter().collect()
+    let structure = &s.project_structure;
+    let folders: Vec<PathBuf> = [root, project]
+        .into_iter()
+        .map(Path::to_path_buf)
+        .chain(structure.content_roots.iter().chain(&structure.dependencies).map(|p| PathBuf::from(p.trim())))
+        .collect();
+    let user = outside_folders(crate::apply::interpreter_user_paths(&python, s), &folders);
+    let key = std::iter::once(&python).chain(&user).map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+    cached_cancellable(root, "python", key, &files, cancel, || {
+        let mut group = python_libraries(&python, Some(root), &folders);
+        if let Some(group) = &mut group {
+            group.roots.extend(library_roots(user));
+        }
+        group.into_iter().collect()
     })
 }
 
-/// Standard library and site-packages folders of a Python interpreter.
-pub fn python_libraries(python: &Path, root: Option<&Path>) -> Option<LibraryGroup> {
-    // In a neutral directory: the working directory comes first on `sys.path` for `-c`.
+/// `paths` without the ones inside, or around, one of the project's `folders`: a library root
+/// opens its files read-only, and the project's own code stays editable.
+fn outside_folders(paths: Vec<PathBuf>, folders: &[PathBuf]) -> Vec<PathBuf> {
+    paths.into_iter().filter(|p| !folders.iter().any(|f| p.starts_with(f) || f.starts_with(p))).collect()
+}
+
+/// Standard library and site-packages folders of a Python interpreter, then the other folders on
+/// its `sys.path` (other site dirs, `lib-dynload`, `.pth` entries) outside the project's `folders`.
+pub fn python_libraries(python: &Path, root: Option<&Path>, folders: &[PathBuf]) -> Option<LibraryGroup> {
+    // In a neutral directory and without the IDE's own `PYTHONPATH`: the working directory comes
+    // first on `sys.path` for `-c`, and neither belongs to the interpreter.
     let dir = crate::python::neutral_dir();
-    let out = query_in(python, &["-c", PYTHON_PATHS], dir.as_ref().map(|d| d.path()), &[], QUERY_TIMEOUT)?;
+    let out =
+        query_in(python, &["-c", PYTHON_PATHS], dir.as_ref().map(|d| d.path()), &[("PYTHONPATH", "")], QUERY_TIMEOUT)?;
     let name = crate::discover::python_sdk(python, "system", root).map(|s| s.name).unwrap_or_else(|| "Python".into());
-    group(name, "python", library_roots(parse_python_paths(&out)))
+    group(name, "python", library_roots(python_library_paths(&out, folders)))
+}
+
+/// The paths [`PYTHON_PATHS`] printed: the `sysconfig` folders, then the `sys.path` ones outside
+/// `folders` (an editable install's `.pth` puts the project's own sources there).
+pub(crate) fn python_library_paths(out: &str, folders: &[PathBuf]) -> Vec<PathBuf> {
+    let mut lists = out.lines().filter(|l| l.trim_start().starts_with('[')).rev().take(2).map(parse_python_paths);
+    let (sys_path, sysconfig) = (lists.next().unwrap_or_default(), lists.next().unwrap_or_default());
+    sysconfig.into_iter().chain(outside_folders(sys_path, folders)).collect()
+}
+
+/// `sys.path` of `python` started on its own; `None` when it cannot run or was cancelled.
+pub fn python_sys_path(python: &Path, cancel: &CancellationToken) -> Option<Vec<PathBuf>> {
+    // In a neutral directory and without the IDE's own `PYTHONPATH`: neither belongs to the
+    // interpreter. `-c` puts `''` first for the working directory; a hook may add non-strings.
+    let dir = crate::python::neutral_dir()?;
+    let script = "import json,sys;print(json.dumps([p for p in sys.path if isinstance(p,str) and p]))";
+    let out = query_in_cancellable(python, &["-c", script], dir.path(), &[("PYTHONPATH", "")], QUERY_TIMEOUT, cancel)?;
+    Some(parse_python_paths(&out))
 }
 
 pub(crate) fn parse_python_paths(out: &str) -> Vec<PathBuf> {
@@ -454,16 +497,17 @@ fn ruby_groups(root: &Path, _project: &Path, s: &Settings, cancel: &Cancellation
 
 // ------------------------------------------------------------------ jdk
 
-fn jdk_groups(root: &Path, _project: &Path, s: &Settings, cancel: &CancellationToken) -> Vec<LibraryGroup> {
-    // Java modules without a build manifest carry `.classpath` / `.project` /
-    // `.idea` instead; a configured JDK or declared source roots mark one too.
+fn jdk_groups(root: &Path, project: &Path, s: &Settings, cancel: &CancellationToken) -> Vec<LibraryGroup> {
+    // Java modules without a build manifest carry `.classpath` / `.project` / `.idea`, Project
+    // Structure libraries, or `.java` sources instead. The configured JDK only picks which JDK:
+    // it may come from global settings, so it doesn't make a Rust or Go project a Java one.
     let files = match manifests(root, JAVA_MANIFESTS) {
         Some(files) => files,
         None => {
             let java = [".classpath", ".project"].iter().any(|f| root.join(f).is_file())
                 || idea_java_project(root)
-                || !s.languages.java.jdk.trim().is_empty()
-                || !s.project_structure.source_roots.is_empty();
+                || !s.project_structure.libraries.is_empty()
+                || has_java_sources(root, project, s);
             if !java {
                 return Vec::new();
             }
@@ -478,11 +522,60 @@ fn jdk_groups(root: &Path, _project: &Path, s: &Settings, cancel: &CancellationT
     })
 }
 
+/// A `.java` file in a Project Structure source root or in `root`. Source roots are marked in
+/// any project (a Rust crate's `src` too), so only the files they hold say the module is Java.
+/// Bounded like jdtls's trigger search; gitignored and hidden folders (`target`, `.git`) are skipped.
+fn has_java_sources(root: &Path, project: &Path, s: &Settings) -> bool {
+    let source_roots = s.project_structure.source_roots.iter().filter_map(|r| crate::apply::setting_path(project, r));
+    source_roots.chain([root.to_path_buf()]).filter(|dir| dir.is_dir()).any(|dir| {
+        ignore::WalkBuilder::new(dir)
+            .max_depth(Some(32))
+            .build()
+            .take(4000)
+            .filter_map(Result::ok)
+            .any(|e| e.file_type().is_some_and(|t| t.is_file()) && e.path().extension().is_some_and(|x| x == "java"))
+    })
+}
+
+/// The class roots of Project Structure library entry `entry`: `dir/*.jar` and `dir/**/*.jar` list the
+/// folder's jars, a folder holding jars (e.g. `WEB-INF/lib`) lists them all, anything else is itself.
+pub fn library_class_paths(root: &Path, entry: &str) -> Vec<PathBuf> {
+    if let Some((base, recursive)) = ide_core::settings::split_jar_glob(entry) {
+        return crate::apply::setting_path(root, base)
+            .map(|dir| ide_core::settings::jar_files(&dir, recursive))
+            .unwrap_or_default();
+    }
+    let Some(path) = crate::apply::setting_path(root, entry.trim()) else { return Vec::new() };
+    if path.is_dir() {
+        let jars = ide_core::settings::jar_files(&path, true);
+        if !jars.is_empty() {
+            return jars;
+        }
+    }
+    vec![path]
+}
+
 fn project_structure_groups(root: &Path, s: &Settings) -> Vec<LibraryGroup> {
     let mut out = Vec::new();
+    let push_archive = |roots: &mut Vec<LibraryRoot>, path: &Path| {
+        let label =
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+        roots.push(LibraryRoot { name: label, path: ide_vfs::archive_root(path).into() });
+    };
     for lib in &s.project_structure.libraries {
         let mut roots = Vec::new();
-        for entry in lib.classes.iter().chain(&lib.sources) {
+        for path in lib.classes.iter().flat_map(|entry| library_class_paths(root, entry)) {
+            if path.is_file() {
+                push_archive(&mut roots, &path);
+            } else if path.is_dir() {
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                roots.push(LibraryRoot { name: label, path: path.into() });
+            }
+        }
+        for entry in &lib.sources {
             let Some(path) = crate::apply::setting_path(root, entry) else { continue };
             let label = path
                 .file_name()
@@ -789,7 +882,13 @@ pub(crate) fn package_dependencies(package_json: &str) -> Vec<String> {
 // ------------------------------------------------------------------ rust
 
 /// `locked`: `cargo metadata --locked`, which fails instead of writing a Cargo.lock.
-fn rust_groups(root: &Path, s: &Settings, locked: bool, cancel: &CancellationToken) -> Vec<LibraryGroup> {
+fn rust_groups(
+    root: &Path,
+    project: &Path,
+    s: &Settings,
+    locked: bool,
+    cancel: &CancellationToken,
+) -> Vec<LibraryGroup> {
     let Some(files) = manifests(root, CARGO_MANIFESTS) else { return Vec::new() };
     if !root.join("Cargo.toml").is_file() {
         return Vec::new();
@@ -819,7 +918,7 @@ fn rust_groups(root: &Path, s: &Settings, locked: bool, cancel: &CancellationTok
                 args.push("--locked");
             }
             let json = query_in_cancellable(&cargo, &args, root, &[], GRAPH_TIMEOUT, cancel)?;
-            let roots = parse_cargo_metadata(&json)?;
+            let roots = outside_project(parse_cargo_metadata(&json)?, project);
             Some(group("Cargo dependencies", "cargo", named_roots(roots)).into_iter().collect())
         });
         // An edited manifest that names crates not downloaded yet fails offline until the next
@@ -872,6 +971,13 @@ fn cargo_lock_roots(root: &Path, home: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// Drops the path dependencies that lie inside the open project: a sibling crate of a separate
+/// workspace (`vpn-core = { path = ".." }`) is the project's own code, not an external library.
+/// A `vendor` copy stays a library, as for Go modules.
+pub(crate) fn outside_project(roots: Vec<(String, PathBuf)>, project: &Path) -> Vec<(String, PathBuf)> {
+    roots.into_iter().filter(|(_, dir)| !is_project_source(project, dir)).collect()
+}
+
 /// `(name version, source dir)` of the non-workspace packages in `cargo metadata` output, by name.
 pub(crate) fn parse_cargo_metadata(json: &str) -> Option<Vec<(String, PathBuf)>> {
     #[derive(Deserialize)]
@@ -913,7 +1019,7 @@ fn go_groups(root: &Path, project: &Path, s: &Settings, cancel: &CancellationTok
         return Vec::new();
     }
     if let Ok(work) = std::fs::read_to_string(root.join("go.work")) {
-        for module in ide_run::go::work_modules(&work) {
+        for module in ide_core::go::work_modules(&work) {
             files.extend([root.join(&module).join("go.mod"), root.join(&module).join("go.sum")]);
         }
     }
@@ -1091,6 +1197,115 @@ fn package_label(dep: &crate::zig::ZonDependency, hash: &str) -> String {
 }
 
 #[cfg(test)]
+mod python_tests {
+    use super::*;
+
+    #[test]
+    fn user_paths_inside_or_around_the_project_are_not_library_roots() {
+        let folders = [PathBuf::from("/work/app"), PathBuf::from("/work/attached")];
+        let paths = ["/work/app/stubs", "/work/app", "/work", "/work/attached/src", "/shared/lib", "/work/apple"];
+        assert_eq!(
+            outside_folders(paths.iter().map(PathBuf::from).collect(), &folders),
+            [PathBuf::from("/shared/lib"), PathBuf::from("/work/apple")]
+        );
+    }
+
+    #[test]
+    fn external_libraries_list_user_paths_outside_the_project_only() {
+        let Some(python) = crate::exec::which("python3") else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (root, attached, shared) = (base.join("app"), base.join("attached"), base.join("shared"));
+        for dir in [&root.join("stubs"), &attached.join("src"), &shared] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let mut s = Settings::default();
+        s.languages.python.interpreter = text(&python);
+        s.project_structure.dependencies = vec![text(&attached)];
+        s.languages.python.interpreter_paths =
+            [(text(&python), vec![text(&root.join("stubs")), text(&attached.join("src")), text(&base), text(&shared)])]
+                .into();
+        let groups = python_groups(&root, &root, &s, &CancellationToken::new());
+        let roots: Vec<&Path> = groups.iter().flat_map(|g| &g.roots).map(|r| Path::new(&*r.path)).collect();
+        assert!(roots.contains(&shared.as_path()), "{roots:?}");
+        // The project's own folders stay editable: a library root opens read-only.
+        for inside in [root.join("stubs"), attached.join("src"), base.clone()] {
+            assert!(!roots.contains(&inside.as_path()), "{roots:?}");
+        }
+    }
+
+    #[test]
+    fn sys_path_is_the_interpreters_own_and_can_be_cancelled() {
+        let Some(python) = crate::exec::which("python3") else { return };
+        let paths = python_sys_path(&python, &CancellationToken::new()).unwrap();
+        // Site hooks can add non-filesystem entries for editable packages.
+        assert!(paths.iter().any(|p| p.is_absolute()), "{paths:?}");
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(python_sys_path(&python, &cancelled), None);
+        assert_eq!(python_sys_path(Path::new("/no/such/python"), &CancellationToken::new()), None);
+    }
+}
+
+#[cfg(test)]
+mod jdk_tests {
+    use super::*;
+
+    /// The JDK is listed for Java modules only; the configured JDK picks which one.
+    #[test]
+    fn jdk_is_listed_for_java_modules_only() {
+        let write = |root: &Path, rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let java_iml = r#"<module type="JAVA_MODULE" version="4" />"#;
+        // (case, files, module checked, source roots, expects the JDK)
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, &'a [&'a str], bool);
+        let cases: &[Case] = &[
+            ("Rust only", &[("Cargo.toml", "[package]"), ("src/main.rs", "")], ".", &[], false),
+            ("Rust with a source root", &[("Cargo.toml", "[package]"), ("src/main.rs", "")], ".", &["src"], false),
+            ("Rust, .java in a hidden folder", &[("Cargo.toml", ""), (".gen/A.java", "")], ".", &[], false),
+            ("Go .idea (no Java SDK)", &[("go.mod", ""), (".idea/misc.xml", "<project/>")], ".", &[], false),
+            ("Maven", &[("pom.xml", "<project/>")], ".", &[], true),
+            ("Gradle", &[("build.gradle.kts", "")], ".", &[], true),
+            ("Eclipse .classpath only", &[(".classpath", "<classpath/>")], ".", &[], true),
+            ("Eclipse .project only", &[(".project", "<projectDescription/>")], ".", &[], true),
+            (
+                "Java .idea misc.xml",
+                &[(".idea/misc.xml", r#"<component project-jdk-type="JavaSDK"/>"#)],
+                ".",
+                &[],
+                true,
+            ),
+            ("Java .iml", &[(".idea/modules.xml", "<project/>"), ("app.iml", java_iml)], ".", &[], true),
+            ("Bare folder with .java", &[("Main.java", "class Main {}")], ".", &[], true),
+            ("Java source root", &[("code/a/B.java", "")], ".", &["code"], true),
+            ("Monorepo: Rust root", &[("Cargo.toml", ""), ("service/pom.xml", "")], ".", &[], false),
+            ("Monorepo: Java module", &[("Cargo.toml", ""), ("service/pom.xml", "")], "service", &[], true),
+        ];
+        for (case, files, module, source_roots, expected) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let project = tmp.path().canonicalize().unwrap();
+            let jdk = project.join("jdk1.8.0_331");
+            std::fs::create_dir_all(jdk.join("bin")).unwrap();
+            crate::java::write_test_java(&jdk);
+            std::fs::write(jdk.join("release"), "JAVA_VERSION=\"1.8.0_331\"\n").unwrap();
+            for (rel, text) in *files {
+                write(&project, rel, text);
+            }
+            let mut s = Settings::default();
+            // As global settings carry it into every project.
+            s.languages.java.jdk = jdk.to_string_lossy().into_owned();
+            s.project_structure.source_roots = source_roots.iter().map(|r| (*r).to_owned()).collect();
+            let groups = jdk_groups(&project.join(module), &project, &s, &CancellationToken::new());
+            assert_eq!(groups.iter().any(|g| g.kind == "jdk"), *expected, "{case}: {groups:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod go_cache_tests {
     use super::*;
 
@@ -1201,7 +1416,9 @@ mod go_cache_tests {
         let mut settings = Settings::default();
         settings.languages.rust.toolchain = "tools".into();
         assert!(project_libraries(root, &settings, &[]).is_empty());
-        let source = root.join("local");
+        // Outside the project: a path dependency inside it is the project's own code.
+        let external = tempfile::tempdir().unwrap();
+        let source = external.path().join("local");
         std::fs::create_dir(&source).unwrap();
         let json = serde_json::json!({"packages": [{"id":"dep", "name":"dep", "version":"1.0.0", "source":null,
             "manifest_path":source.join("Cargo.toml")}], "workspace_members":[]});

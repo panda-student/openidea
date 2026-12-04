@@ -3,6 +3,7 @@
  * configuration starts; the first failure aborts the launch.
  */
 import { useProject } from "@/platform/project";
+import { buildToolLaunchConfig } from "@/platform/buildModel";
 import { buildCMake, isCMakeBuild } from "./cmake";
 import { dotnetProjectFile } from "./dotnetTypes";
 import { useBuildPresentation } from "@/platform/projectPresentation";
@@ -14,7 +15,9 @@ import { workflowSettings } from "@/platform/workflowSettings";
 import { notifications, toolWindowService, useContributions } from "@/workbench/contributions";
 import { externalToolConfig } from "./externalTools";
 import { toolWindowTitle } from "@/workbench/toolwindows/title";
+import { runConfigurationToCompletion } from "./configurationChecks";
 import { startRun, useRun } from "./store";
+import { buildTomcatArtifact, TOMCAT_BUILD_TASK } from "./tomcat";
 
 export const BUILD_ACTION = "build.buildProject";
 
@@ -23,6 +26,9 @@ export type BeforeLaunchKind =
   | "build"
   | "buildModule"
   | "buildArtifacts"
+  | typeof TOMCAT_BUILD_TASK
+  | "maven"
+  | "gradle"
   | "tool"
   | "command"
   | "toolWindow"
@@ -33,6 +39,9 @@ export const TASK_LABELS: Record<BeforeLaunchKind, string> = {
   build: "Build Project",
   buildModule: "Build Module",
   buildArtifacts: "Build Artifacts",
+  [TOMCAT_BUILD_TASK]: "Build",
+  maven: "Run Maven Goal",
+  gradle: "Run Gradle Task",
   dotnetBuild: "Build .NET project",
   tool: "Run External Tool",
   command: "Run Shell Command",
@@ -51,6 +60,11 @@ export function taskLabel(task: BeforeLaunchTask, configs: readonly RunConfig[] 
       return target ? `Build Module '${target}'` : "Build Module";
     case "buildArtifacts":
       return "Build Artifacts";
+    case TOMCAT_BUILD_TASK:
+      return TASK_LABELS[TOMCAT_BUILD_TASK];
+    case "maven":
+    case "gradle":
+      return target ? `${tx(TASK_LABELS[task.kind])}: ${target}` : tx(TASK_LABELS[task.kind]);
     case "dotnetBuild":
       return "Build .NET project";
     case "tool":
@@ -67,7 +81,16 @@ export function taskLabel(task: BeforeLaunchTask, configs: readonly RunConfig[] 
 }
 
 /** Runs `config` to completion: true when it exited with code 0. */
-async function runToEnd(config: RunConfig, chain: readonly string[], show?: boolean): Promise<boolean> {
+async function runToEnd(
+  config: RunConfig,
+  chain: readonly string[],
+  show?: boolean,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal) {
+    const results = await runConfigurationToCompletion(config, signal, chain);
+    return results.every((result) => result.exitCode === 0 && !result.failedTests);
+  }
   let done!: (ok: boolean) => void;
   const exited = new Promise<boolean>((resolve) => (done = resolve));
   const session = await startRun(config, undefined, undefined, {
@@ -84,6 +107,7 @@ async function runTask(
   config: RunConfig,
   chain: readonly string[],
   show?: boolean,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   const target = task.target ?? "";
   switch (task.kind) {
@@ -111,19 +135,30 @@ async function runTask(
     }
     case "buildArtifacts":
       return buildTask("build.buildArtifacts", { activate: false, wait: true });
+    case TOMCAT_BUILD_TASK:
+      await buildTomcatArtifact(config);
+      return null;
+    case "maven":
+    case "gradle": {
+      const run = task.projectDir ? buildToolLaunchConfig(task.kind, target, task.projectDir) : null;
+      if (!run) return tx("The build tool project is unavailable or the command line is empty");
+      return (await runToEnd({ ...run, id: `${run.id}:before:${config.id}` }, chain, show, signal))
+        ? null
+        : tx`Build tool task '${target}' failed`;
+    }
     case "run": {
       if (chain.includes(target)) return "The before launch tasks run in a cycle";
       const other = useRun.getState().configs.find((c) => c.id === target);
       if (!other) return `Configuration '${target}' no longer exists`;
       if (isCMakeBuild(other)) return buildCMake(other.id, show === true);
-      return (await runToEnd(other, chain, show)) ? null : `'${other.name}' failed`;
+      return (await runToEnd(other, chain, show, signal)) ? null : `'${other.name}' failed`;
     }
     case "tool": {
       const tool = workflowSettings().externalTools.find((t) => t.id === target);
       if (!tool) return `External tool '${target}' no longer exists`;
       const run = await externalToolConfig(tool);
       if (!run) return `'${tool.name}' was not run`;
-      return (await runToEnd({ ...run, id: `${run.id}:before:${config.id}` }, chain, show))
+      return (await runToEnd({ ...run, id: `${run.id}:before:${config.id}` }, chain, show, signal))
         ? null
         : `'${tool.name}' failed`;
     }
@@ -141,11 +176,11 @@ async function runTask(
         isTest: false,
         debugAdapter: null,
       };
-      return (await runToEnd(run, chain, show)) ? null : `'${target}' failed`;
+      return (await runToEnd(run, chain, show, signal)) ? null : `'${target}' failed`;
     }
     case "toolWindow": {
       if (!useContributions.getState().toolWindows.has(target)) return `Tool window '${target}' is not available`;
-      toolWindowService().show(target, true);
+      if (!signal) toolWindowService().show(target, true);
       return null;
     }
     default:
@@ -154,14 +189,22 @@ async function runTask(
 }
 
 /** The installed runner: every task in order; a failure is reported and aborts. */
-export async function runBeforeLaunch(config: RunConfig, chain: readonly string[], show?: boolean): Promise<boolean> {
+export async function runBeforeLaunch(
+  config: RunConfig,
+  chain: readonly string[],
+  show?: boolean,
+  signal?: AbortSignal,
+): Promise<boolean> {
   for (const task of config.beforeLaunch ?? []) {
+    signal?.throwIfAborted();
     let error: string | null;
     try {
-      error = await runTask(task, config, chain, show);
+      // oxlint-disable-next-line no-await-in-loop -- tasks run in order; the first failure aborts the launch and cancellation is checked between tasks
+      error = await runTask(task, config, chain, show, signal);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
+    signal?.throwIfAborted();
     if (error) {
       notifications().notify({
         group: "run",

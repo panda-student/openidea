@@ -1,4 +1,5 @@
-use ide_core::NullSink;
+mod common;
+
 #[cfg(unix)]
 use ide_host::ops;
 use ide_host::{Host, HostConfig, catalogue::TrustClass, trust::TrustStore};
@@ -8,17 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn host(base: &Path, environment: bool) -> Arc<Host> {
-    Arc::new(Host::new(HostConfig {
-        config_dir: base.join("config"),
-        data_dir: base.join("data"),
-        local_data_dir: base.join("data"),
-        languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
-        syntax: Arc::default(),
-        sink_for: Box::new(|_| Arc::new(NullSink)),
-        owner: |w| w,
-        runtime: tokio::runtime::Handle::current(),
-        project_environment: environment,
-    }))
+    Arc::new(Host::new(HostConfig { project_environment: environment, ..common::host_config(base) }))
 }
 
 /// Each class against each window state: a trusted project, a Restricted one, and no project.
@@ -89,7 +80,7 @@ async fn welcome_window_browses_selected_ssh_host_without_executing_commands() {
         auth: SshAuth::Password,
         ..Default::default()
     }]);
-    ssh.set_secret("selected-host", Some("secret".into()), false);
+    ssh.set_secret("selected-host", Some("secret".into()), false).unwrap();
     assert!(ssh.session("selected-host").await.is_err());
     ssh.trust_host("selected-host").await.unwrap();
 
@@ -208,9 +199,8 @@ async fn malicious_project_stays_editable_then_starts_in_place_after_trust() {
         )
     };
     assert!(sync().await.is_err(), "restricted build marker: {}", root.join("build.marker").exists());
-    assert!(
-        ops::sdk::sdk_locate_tools(&host, "missing-window", vec!["server".into()], Some(root.clone())).await.is_err()
-    );
+    // SDK lookups run from the Welcome screen too (#7389), but a restricted project still refuses them.
+    assert!(ops::sdk::sdk_locate_tools(&host, "main", vec!["server".into()], Some(root.clone())).await.is_err());
     assert!(host.authorize("main", TrustClass::Trusted).is_err());
     tokio::time::sleep(Duration::from_millis(200)).await;
     for marker in ["hook.marker", "lsp.marker", "build.marker"] {
@@ -352,7 +342,6 @@ async fn restricted_git_views_ignore_project_executables_and_mutations_cannot_ru
     project.with_repo(|repo| repo.commit("trusted", false, false)).unwrap();
     assert!(root.join("git-executable.marker").exists());
     assert!(root.join("git-hook.marker").exists());
-    ide_vcs::set_git_executable(None);
     host.shutdown().await;
 }
 
@@ -426,4 +415,58 @@ async fn a_project_created_with_new_project_is_trusted() {
     let sibling = tmp.path().join("projects/other");
     std::fs::create_dir(&sibling).unwrap();
     assert!(!host.trust.status(&sibling).unwrap().trusted);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attached_container_member_trust_change_emits_event_for_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(tmp.path()).unwrap();
+    let container = base.join("ws");
+    let member_a = base.join("member-a");
+    let member_b = base.join("member-b");
+    for path in [&container, &member_a, &member_b] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    ide_workspace::workspace::Workspace::save(&container, "WS", vec![member_a.clone(), member_b.clone()], true)
+        .unwrap();
+
+    let events = Arc::new(parking_lot::Mutex::new(Vec::<ide_core::IdeEvent>::new()));
+    let captured = events.clone();
+    let mut cfg = common::host_config(&base.join("app"));
+    cfg.sink_for = Box::new(move |_window| {
+        let captured = captured.clone();
+        Arc::new(move |ev| captured.lock().push(ev))
+    });
+    let host = Arc::new(Host::new(cfg));
+
+    host.trust.decide(&container, true, false).unwrap();
+    host.trust.decide(&member_a, true, false).unwrap();
+    host.trust.decide(&member_b, true, false).unwrap();
+    host.open_project("main", &container).unwrap();
+    events.lock().clear();
+
+    // Revoking trust on an attached-only member keeps the container window trusted, yet still emits
+    // ProjectTrustChanged for that member so open previews recheck its trust immediately.
+    host.set_project_trust(&member_b, false, false).await.unwrap();
+    assert!(
+        events.lock().iter().any(|ev| matches!(
+            ev,
+            ide_core::IdeEvent::ProjectTrustChanged { root, trusted: false } if root.0 == member_b
+        )),
+        "expected ProjectTrustChanged(member_b, false), got {:?}",
+        *events.lock()
+    );
+
+    events.lock().clear();
+    host.set_project_trust(&member_b, true, false).await.unwrap();
+    assert!(
+        events.lock().iter().any(|ev| matches!(
+            ev,
+            ide_core::IdeEvent::ProjectTrustChanged { root, trusted: true } if root.0 == member_b
+        )),
+        "expected ProjectTrustChanged(member_b, true), got {:?}",
+        *events.lock()
+    );
+
+    host.shutdown().await;
 }
